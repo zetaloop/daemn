@@ -1,0 +1,66 @@
+# daemn
+
+Native local IPC for Rust on macOS, Linux, and Windows.
+
+```rust,no_run
+use std::io::{self, Read, Write};
+
+let mut stream = daemn::connect("my-service")?;
+stream.write_all(b"hello")?;
+let mut response = [0; 5];
+stream.read_exact(&mut response)?;
+# Ok::<(), io::Error>(())
+```
+
+A server binds its name and accepts independent connections:
+
+```rust,no_run
+use std::{io, thread};
+
+let mut listener = daemn::listen("my-service")?;
+for stream in listener.incoming() {
+    let (mut reader, mut writer) = stream?.split();
+    thread::spawn(move || io::copy(&mut reader, &mut writer));
+}
+# Ok::<(), io::Error>(())
+```
+
+## Names and access
+
+Applications choose the service name. Ordinary local users within the same native namespace can connect to it. Creating another listener with the same name fails.
+
+| Platform | Named endpoint | Data transport |
+|---|---|---|
+| macOS | Current Mach bootstrap domain | Anonymous Unix socket pair, transferred through fileport |
+| Linux | Current network namespace | Abstract Unix stream |
+| Windows | Local named-pipe namespace | Overlapped byte-mode pipe |
+
+macOS user and GUI domains share Mach names for the same account; different accounts ordinarily have different bootstrap domains. Linux containers can have separate network namespaces. Platform sandbox and access policies also apply.
+
+Names follow the platform's naming limits. Applications can choose separate names for workspaces, configurations, or accounts.
+
+## Connections
+
+`Stream` implements `Read` and `Write`. `split()` produces a `ReadHalf` and `WriteHalf` sharing the underlying handle. Each half can move to its own thread. Borrowed streams and halves also implement their respective I/O traits.
+
+The last owner releases the connection. Dropping one half leaves the other usable. `shutdown()` explicitly ends both directions and wakes blocked I/O. Request completion and delivery acknowledgments belong to the application's protocol; dropping the writing half does not send a write-side EOF.
+
+macOS configures both socket buffers to 64 KiB. Windows uses a separate completion event for each direction, with a shared pipe handle. Listener names and transport resources are managed by the operating system.
+
+## Example
+
+Run the echo server in one terminal:
+
+```sh
+cargo run --example echo -- listen my-service
+```
+
+Connect from another:
+
+```sh
+cargo run --example echo -- connect my-service hello
+```
+
+## License
+
+MIT

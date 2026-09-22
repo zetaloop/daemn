@@ -1,0 +1,327 @@
+use std::{
+    ffi::{CStr, CString},
+    io,
+    mem::{self, ManuallyDrop},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+};
+
+use mach2::{
+    bootstrap::{
+        BOOTSTRAP_MAX_NAME_LEN, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_NOT_PRIVILEGED,
+        BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_UNKNOWN_SERVICE, bootstrap_check_in, bootstrap_look_up,
+        bootstrap_port, bootstrap_strerror,
+    },
+    kern_return::KERN_SUCCESS,
+    mach_port::{mach_port_allocate, mach_port_deallocate, mach_port_mod_refs},
+    message::{
+        MACH_MSG_MASK, MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
+        MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX, MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_BODY_ERROR,
+        MACH_RCV_MSG, MACH_SEND_INVALID_DEST, MACH_SEND_MSG, mach_msg, mach_msg_body_t,
+        mach_msg_destroy, mach_msg_header_t, mach_msg_port_descriptor_t, mach_msg_trailer_t,
+    },
+    notify::MACH_NOTIFY_SEND_ONCE,
+    port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t},
+    traps::mach_task_self,
+};
+
+pub(crate) type Stream = UnixStream;
+
+unsafe extern "C" {
+    fn fileport_makeport(fd: libc::c_int, port: *mut mach_port_t) -> libc::c_int;
+    fn fileport_makefd(port: mach_port_t) -> libc::c_int;
+}
+
+#[derive(Debug)]
+struct ReceiveRight(mach_port_t);
+
+impl Drop for ReceiveRight {
+    fn drop(&mut self) {
+        unsafe {
+            mach_port_mod_refs(mach_task_self(), self.0, MACH_PORT_RIGHT_RECEIVE, -1);
+        }
+    }
+}
+
+struct SendRight(mach_port_t);
+
+impl Drop for SendRight {
+    fn drop(&mut self) {
+        unsafe {
+            mach_port_deallocate(mach_task_self(), self.0);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Packet {
+    header: mach_msg_header_t,
+    body: mach_msg_body_t,
+    file: mach_msg_port_descriptor_t,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Message {
+    packet: Packet,
+    trailer: mach_msg_trailer_t,
+}
+
+impl Message {
+    fn receive(port: mach_port_t) -> io::Result<Self> {
+        let mut message = ManuallyDrop::new(Self::default());
+        let result = unsafe {
+            mach_msg(
+                &raw mut message.packet.header,
+                MACH_RCV_MSG,
+                0,
+                size_of::<Self>() as u32,
+                port,
+                MACH_MSG_TIMEOUT_NONE,
+                MACH_PORT_NULL,
+            )
+        };
+        if result != KERN_SUCCESS {
+            if result & !MACH_MSG_MASK == MACH_RCV_BODY_ERROR {
+                unsafe { mach_msg_destroy(&raw mut message.packet.header) };
+            }
+            return Err(mach_error(result));
+        }
+        Ok(ManuallyDrop::into_inner(message))
+    }
+
+    fn send(mut self) -> io::Result<()> {
+        let size = self.packet.header.msgh_size;
+        let result = unsafe {
+            mach_msg(
+                &raw mut self.packet.header,
+                MACH_SEND_MSG,
+                size,
+                0,
+                MACH_PORT_NULL,
+                MACH_MSG_TIMEOUT_NONE,
+                MACH_PORT_NULL,
+            )
+        };
+        if result != KERN_SUCCESS {
+            return Err(mach_error(result));
+        }
+        mem::forget(self);
+        Ok(())
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        unsafe { mach_msg_destroy(&raw mut self.packet.header) };
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Listener(ReceiveRight);
+
+pub(crate) fn listen(name: &str) -> io::Result<Listener> {
+    let name = name_c_string(name)?;
+    let mut port = MACH_PORT_NULL;
+    let result = unsafe { bootstrap_check_in(bootstrap_port, name.as_ptr(), &raw mut port) };
+    if result == BOOTSTRAP_NOT_PRIVILEGED && look_up(&name).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "endpoint name is already registered",
+        ));
+    }
+    if result != KERN_SUCCESS {
+        return Err(bootstrap_error(result));
+    }
+    Ok(Listener(ReceiveRight(port)))
+}
+
+pub(crate) fn connect(name: &str) -> io::Result<Stream> {
+    let service = look_up(&name_c_string(name)?)?;
+    let mut port = MACH_PORT_NULL;
+    let result =
+        unsafe { mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &raw mut port) };
+    if result != KERN_SUCCESS {
+        return Err(mach_error(result));
+    }
+    let reply = ReceiveRight(port);
+    Message {
+        packet: Packet {
+            header: mach_msg_header_t {
+                msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                msgh_size: size_of::<mach_msg_header_t>() as u32,
+                msgh_remote_port: service.0,
+                msgh_local_port: reply.0,
+                msgh_id: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .send()?;
+
+    let response = Message::receive(reply.0)?;
+    let packet = &response.packet;
+    if packet.header.msgh_id == MACH_NOTIFY_SEND_ONCE {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "listener closed before accepting the connection",
+        ));
+    }
+    if packet.header.msgh_id != 2
+        || packet.header.msgh_size as usize != size_of::<Packet>()
+        || packet.header.msgh_bits & MACH_MSGH_BITS_COMPLEX == 0
+        || packet.body.msgh_descriptor_count != 1
+        || u32::from(packet.file.type_) != MACH_MSG_PORT_DESCRIPTOR
+        || u32::from(packet.file.disposition) != MACH_MSG_TYPE_MOVE_SEND
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid connection response",
+        ));
+    }
+    let fd = unsafe { fileport_makefd(packet.file.name) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut socket_type = 0;
+    let mut length = size_of_val(&socket_type) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut socket_type).cast(),
+            &raw mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut address: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length = size_of_val(&address) as libc::socklen_t;
+    let result =
+        unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut length) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if socket_type != libc::SOCK_STREAM || i32::from(address.ss_family) != libc::AF_UNIX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "connection descriptor is not a Unix stream",
+        ));
+    }
+    Ok(UnixStream::from(fd))
+}
+
+impl Listener {
+    pub(crate) fn accept(&mut self) -> io::Result<Stream> {
+        let mut request = Message::receive(self.0.0)?;
+        let header = &request.packet.header;
+        if header.msgh_id != 1
+            || header.msgh_size as usize != size_of::<mach_msg_header_t>()
+            || header.msgh_bits & MACH_MSGH_BITS_COMPLEX != 0
+            || header.msgh_bits & MACH_MSGH_BITS_REMOTE_MASK != MACH_MSG_TYPE_MOVE_SEND_ONCE
+            || header.msgh_remote_port == MACH_PORT_NULL
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid connection request",
+            ));
+        }
+        let (server, client) = UnixStream::pair()?;
+        for stream in [&server, &client] {
+            let capacity: libc::c_int = 65_536;
+            for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                let result = unsafe {
+                    libc::setsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&raw const capacity).cast(),
+                        size_of_val(&capacity) as libc::socklen_t,
+                    )
+                };
+                if result != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        let mut file = MACH_PORT_NULL;
+        if unsafe { fileport_makeport(client.as_raw_fd(), &raw mut file) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let remote = mem::replace(&mut request.packet.header.msgh_remote_port, MACH_PORT_NULL);
+        Message {
+            packet: Packet {
+                header: mach_msg_header_t {
+                    msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0)
+                        | MACH_MSGH_BITS_COMPLEX,
+                    msgh_size: size_of::<Packet>() as u32,
+                    msgh_remote_port: remote,
+                    msgh_id: 2,
+                    ..Default::default()
+                },
+                body: mach_msg_body_t {
+                    msgh_descriptor_count: 1,
+                },
+                file: mach_msg_port_descriptor_t::new(file, MACH_MSG_TYPE_MOVE_SEND),
+            },
+            ..Default::default()
+        }
+        .send()?;
+        Ok(server)
+    }
+}
+
+fn name_c_string(name: &str) -> io::Result<CString> {
+    if name.len() >= BOOTSTRAP_MAX_NAME_LEN as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "endpoint name exceeds the Mach name limit",
+        ));
+    }
+    CString::new(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn look_up(name: &CStr) -> io::Result<SendRight> {
+    let mut port = MACH_PORT_NULL;
+    let result = unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &raw mut port) };
+    if result != KERN_SUCCESS {
+        return Err(bootstrap_error(result));
+    }
+    Ok(SendRight(port))
+}
+
+fn bootstrap_error(code: i32) -> io::Error {
+    let kind = match code {
+        BOOTSTRAP_NAME_IN_USE | BOOTSTRAP_SERVICE_ACTIVE => io::ErrorKind::AddrInUse,
+        BOOTSTRAP_UNKNOWN_SERVICE => io::ErrorKind::NotFound,
+        BOOTSTRAP_NOT_PRIVILEGED => io::ErrorKind::PermissionDenied,
+        _ => io::ErrorKind::Other,
+    };
+    let description = unsafe { CStr::from_ptr(bootstrap_strerror(code)) };
+    io::Error::new(
+        kind,
+        format!("bootstrap: {} ({code})", description.to_string_lossy()),
+    )
+}
+
+fn mach_error(code: i32) -> io::Error {
+    let kind = if code == MACH_SEND_INVALID_DEST {
+        io::ErrorKind::ConnectionRefused
+    } else {
+        io::ErrorKind::Other
+    };
+    let description = unsafe { CStr::from_ptr(libc::mach_error_string(code)) };
+    io::Error::new(
+        kind,
+        format!("Mach IPC: {} ({code})", description.to_string_lossy()),
+    )
+}

@@ -1,0 +1,318 @@
+use std::{
+    io::{self, Read, Write},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::{self, NonNull},
+    sync::Mutex,
+};
+
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_NOT_FOUND,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    },
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        SECURITY_ATTRIBUTES,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+        WriteFile,
+    },
+    System::{
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            WaitNamedPipeW,
+        },
+        Threading::CreateEventW,
+    },
+};
+
+const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+
+#[derive(Debug)]
+struct Security(NonNull<std::ffi::c_void>);
+
+// The descriptor is immutable, owns its allocation, and is independent of the creating thread.
+unsafe impl Send for Security {}
+
+impl Security {
+    fn new() -> io::Result<Self> {
+        let text = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;{CLIENT_ACCESS:#x};;;AU)");
+        let text = wide(&text);
+        let mut descriptor = ptr::null_mut();
+        let success = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                ptr::null_mut(),
+            )
+        };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(
+            NonNull::new(descriptor).expect("security descriptor is null"),
+        ))
+    }
+}
+
+impl Drop for Security {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0.as_ptr()) };
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Listener {
+    name: Vec<u16>,
+    security: Security,
+    pending: OwnedHandle,
+    event: OwnedHandle,
+}
+
+#[derive(Debug)]
+pub(crate) struct Stream {
+    handle: Mutex<Option<OwnedHandle>>,
+    reader: Mutex<OwnedHandle>,
+    writer: Mutex<OwnedHandle>,
+}
+
+pub(crate) fn listen(name: &str) -> io::Result<Listener> {
+    let name = wide(&format!(r"\\.\pipe\{name}"));
+    let security = Security::new()?;
+    let pending = create_pipe(&name, &security, true)?;
+    Ok(Listener {
+        name,
+        security,
+        pending,
+        event: create_event()?,
+    })
+}
+
+pub(crate) fn connect(name: &str) -> io::Result<Stream> {
+    let name = wide(&format!(r"\\.\pipe\{name}"));
+    loop {
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_ACCESS,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            return Stream::new(unsafe { OwnedHandle::from_raw_handle(handle) });
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+            return Err(error);
+        }
+        if unsafe { WaitNamedPipeW(name.as_ptr(), NMPWAIT_WAIT_FOREVER) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
+impl Listener {
+    pub(crate) fn accept(&mut self) -> io::Result<Stream> {
+        loop {
+            let mut overlapped = OVERLAPPED {
+                hEvent: self.event.as_raw_handle(),
+                ..Default::default()
+            };
+            let connected =
+                unsafe { ConnectNamedPipe(self.pending.as_raw_handle(), &raw mut overlapped) };
+            let result = if connected != 0 {
+                Ok(())
+            } else {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(code) if code == ERROR_PIPE_CONNECTED as i32 => Ok(()),
+                    Some(code) if code == ERROR_IO_PENDING as i32 => {
+                        finish(self.pending.as_raw_handle(), &mut overlapped).map(|_| ())
+                    }
+                    _ => Err(error),
+                }
+            };
+            match result {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                    self.pending = create_pipe(&self.name, &self.security, false)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            let next = create_pipe(&self.name, &self.security, false)?;
+            return Stream::new(std::mem::replace(&mut self.pending, next));
+        }
+    }
+}
+
+impl Stream {
+    fn new(handle: OwnedHandle) -> io::Result<Self> {
+        Ok(Self {
+            handle: Mutex::new(Some(handle)),
+            reader: Mutex::new(create_event()?),
+            writer: Mutex::new(create_event()?),
+        })
+    }
+
+    fn transfer(
+        &self,
+        event: &Mutex<OwnedHandle>,
+        start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
+    ) -> io::Result<usize> {
+        let event = event.lock().expect("stream event mutex poisoned");
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..Default::default()
+        };
+        let handle = {
+            let handle = self.handle.lock().expect("stream handle mutex poisoned");
+            let handle = handle.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "connection is shut down")
+            })?;
+            let handle = handle.as_raw_handle();
+            if start(handle, &raw mut overlapped) == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    return Err(error);
+                }
+            }
+            handle
+        };
+        finish(handle, &mut overlapped)
+    }
+
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        let handle = self
+            .handle
+            .lock()
+            .expect("stream handle mutex poisoned")
+            .take();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let error = if unsafe { CancelIoEx(handle.as_raw_handle(), ptr::null()) } == 0 {
+            let error = io::Error::last_os_error();
+            (error.raw_os_error() != Some(ERROR_NOT_FOUND as i32)).then_some(error)
+        } else {
+            None
+        };
+        // Each I/O guard keeps its OVERLAPPED alive until the kernel reports completion.
+        let _reader = self.reader.lock().expect("stream event mutex poisoned");
+        let _writer = self.writer.lock().expect("stream event mutex poisoned");
+        drop(handle);
+        error.map_or(Ok(()), Err)
+    }
+}
+
+impl Read for &Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let length = buffer.len().min(u32::MAX as usize) as u32;
+        self.transfer(&self.reader, |handle, overlapped| unsafe {
+            ReadFile(
+                handle,
+                buffer.as_mut_ptr(),
+                length,
+                ptr::null_mut(),
+                overlapped,
+            )
+        })
+        .or_else(|error| match error.raw_os_error() {
+            Some(code)
+                if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32 =>
+            {
+                Ok(0)
+            }
+            Some(code)
+                if code == ERROR_OPERATION_ABORTED as i32
+                    && self
+                        .handle
+                        .lock()
+                        .expect("stream handle mutex poisoned")
+                        .is_none() =>
+            {
+                Ok(0)
+            }
+            _ if error.kind() == io::ErrorKind::NotConnected => Ok(0),
+            _ => Err(error),
+        })
+    }
+}
+
+impl Write for &Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let length = buffer.len().min(u32::MAX as usize) as u32;
+        self.transfer(&self.writer, |handle, overlapped| unsafe {
+            WriteFile(handle, buffer.as_ptr(), length, ptr::null_mut(), overlapped)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn finish(handle: HANDLE, overlapped: &mut OVERLAPPED) -> io::Result<usize> {
+    let mut transferred = 0;
+    if unsafe { GetOverlappedResult(handle, overlapped, &raw mut transferred, 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(transferred as usize)
+}
+
+fn create_pipe(name: &[u16], security: &Security, first: bool) -> io::Result<OwnedHandle> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let flags = if first {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | flags,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65_536,
+            65_536,
+            0,
+            &attributes,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn create_event() -> io::Result<OwnedHandle> {
+    let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
