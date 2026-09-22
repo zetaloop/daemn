@@ -1,6 +1,6 @@
 # daemn
 
-Native local IPC for Rust on macOS, Linux, and Windows.
+Native local IPC and background processes for Rust on macOS, Linux, and Windows.
 
 ```rust,no_run
 use std::io::{self, Read, Write};
@@ -47,7 +47,32 @@ The last owner releases the connection. Dropping one half leaves the other usabl
 
 macOS configures both socket buffers to 64 KiB. Windows uses a separate completion event for each direction, with a shared pipe handle. Listener names and transport resources are managed by the operating system.
 
-## Example
+## Background processes
+
+`spawn` consumes a standard `Command` and returns a standard `Child`:
+
+```rust,no_run
+use std::{
+    io,
+    process::{Command, Stdio},
+};
+
+let mut command = Command::new("worker");
+command
+    .arg("--serve")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+let child = daemn::spawn(command)?;
+println!("Started process {}", child.id());
+# Ok::<(), io::Error>(())
+```
+
+Unix creates a new session. Windows applies background creation flags and requires the child to leave the caller's job hierarchy. When the caller belongs to a job, creation is suspended until the child's actual job membership is known; a prohibited creation ends before the program runs.
+
+Arguments, environment, working directory, and standard streams come from `Command`. The caller owns the returned `Child`, including its standard exit-status collection responsibilities. `spawn` works independently of named IPC.
+
+## Examples
 
 Run the echo server in one terminal:
 

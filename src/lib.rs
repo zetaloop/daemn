@@ -5,6 +5,10 @@ use std::{
     sync::Arc,
 };
 
+mod process;
+
+pub use process::spawn;
+
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod sys;
