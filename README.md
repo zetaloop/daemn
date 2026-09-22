@@ -72,6 +72,34 @@ Unix creates a new session. Windows applies background creation flags and requir
 
 Arguments, environment, working directory, and standard streams come from `Command`. The caller owns the returned `Child`, including its standard exit-status collection responsibilities. `spawn` works independently of named IPC.
 
+## On-demand services
+
+`connect_or_spawn` connects to an existing service or starts its command:
+
+```rust,no_run
+use std::{
+    io,
+    process::{Command, Stdio},
+};
+
+let mut command = Command::new("worker");
+command
+    .arg("--serve")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+let stream = daemn::connect_or_spawn("my-service", command)?;
+# Ok::<(), io::Error>(())
+```
+
+The service opens its ordinary listener when ready to communicate. Connection success completes startup; an event-driven service can then remain silent until it has something to send. The application controls initialization and its event loop.
+
+A temporary listener named `daemn.<name>` gives one caller ownership of a startup attempt. After acquiring it, that caller checks the service again before spawning. While starting, only this caller checks for the service every 10 ms and observes its child's exit. A child that continues running may take arbitrarily long to become available. Its exit status is collected by a background thread.
+
+Other callers connect to the temporary listener and wait for it to close, then attempt one connection to the service. The temporary listener is released on success, failure, or coordinator exit. If the service is still unavailable, those callers receive a connection error. A later call can initiate another startup attempt.
+
+Coordination sends no application data and uses the same public `listen`, `connect`, and `spawn` operations. Applications can compose their own flow with their own names and protocols. Names are concatenated directly and must fit the native endpoint limits. The service communicates through its own endpoint; its process lifetime is independent of the coordinating caller.
+
 ## Examples
 
 Run the echo server in one terminal:
@@ -84,6 +112,12 @@ Connect from another:
 
 ```sh
 cargo run --example echo -- connect my-service hello
+```
+
+Connect to a service and print its output, starting the supplied command when needed:
+
+```sh
+cargo run --example service -- my-service worker --serve
 ```
 
 ## License

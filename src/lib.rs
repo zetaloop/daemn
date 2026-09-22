@@ -6,8 +6,10 @@ use std::{
 };
 
 mod process;
+mod service;
 
 pub use process::spawn;
+pub use service::connect_or_spawn;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
