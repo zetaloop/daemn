@@ -2,13 +2,6 @@ use std::{io, process::Command, sync::mpsc, thread, time::Duration};
 
 use crate::{Stream, connect, listen, spawn};
 
-/// Connects to a service, starting the supplied command when necessary.
-///
-/// A listener named `daemn.<name>` serializes startup attempts. Its owner checks the service every 10 ms until connected or the child exits. Other callers wait for that listener to close, then attempt one service connection.
-///
-/// The service uses ordinary listen and accept calls. A connection is sufficient for success; receiving application data is independent. A running process may take arbitrarily long to become available.
-///
-/// The spawned process outlives the caller. Its exit status is collected by a background thread. If the coordinating caller exits during initialization, a later call may start another process.
 pub fn connect_or_spawn(name: &str, command: Command) -> io::Result<Stream> {
     match connect(name) {
         Ok(stream) => return Ok(stream),

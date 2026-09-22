@@ -8,9 +8,7 @@ windows_link::link!("ntdll.dll" "system" fn NtResumeProcess(process: windows_sys
 
 /// Creates a process detached from the caller's terminal session or Windows job.
 ///
-/// Program arguments, environment, working directory, and standard streams use the supplied Command configuration. Windows process creation flags are configured for background operation.
-///
-/// The returned Child follows standard-library ownership and exit-status collection semantics.
+/// On Windows, replaces Command's process creation flags.
 pub fn spawn(mut command: Command) -> io::Result<Child> {
     #[cfg(unix)]
     {

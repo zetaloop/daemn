@@ -24,27 +24,22 @@ mod sys;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("daemn supports Linux, macOS, and Windows");
 
-/// A named local endpoint that accepts independent connections.
 #[derive(Debug)]
 pub struct Listener {
     inner: sys::Listener,
 }
 
-/// A full-duplex local byte stream.
 #[derive(Debug)]
 pub struct Stream {
     inner: Arc<sys::Stream>,
 }
 
-/// The reading side of a shared connection.
 #[derive(Debug)]
 pub struct ReadHalf(Stream);
 
-/// The writing side of a shared connection.
 #[derive(Debug)]
 pub struct WriteHalf(Stream);
 
-/// Binds a name in the platform's local IPC namespace.
 pub fn listen(name: &str) -> io::Result<Listener> {
     validate_name(name)?;
     Ok(Listener {
@@ -52,7 +47,6 @@ pub fn listen(name: &str) -> io::Result<Listener> {
     })
 }
 
-/// Connects to a named local endpoint.
 pub fn connect(name: &str) -> io::Result<Stream> {
     validate_name(name)?;
     sys::connect(name).map(Stream::new)
@@ -69,12 +63,10 @@ fn validate_name(name: &str) -> io::Result<()> {
 }
 
 impl Listener {
-    /// Accepts a connection from an independent client.
     pub fn accept(&mut self) -> io::Result<Stream> {
         self.inner.accept().map(Stream::new)
     }
 
-    /// Repeatedly accepts connections.
     pub fn incoming(&mut self) -> impl Iterator<Item = io::Result<Stream>> + '_ {
         std::iter::repeat_with(|| self.accept())
     }
@@ -87,9 +79,7 @@ impl Stream {
         }
     }
 
-    /// Splits the connection without duplicating its underlying handle.
-    ///
-    /// Both halves keep the connection alive. Dropping a half does not send a write-side EOF; the last owner closes the underlying handle.
+    /// The connection stays open until both halves are dropped or shutdown is called.
     pub fn split(self) -> (ReadHalf, WriteHalf) {
         let reader = Self {
             inner: Arc::clone(&self.inner),
