@@ -222,61 +222,67 @@ pub(crate) fn connect(name: &str) -> io::Result<Stream> {
 
 impl Listener {
     pub(crate) fn accept(&mut self) -> io::Result<Stream> {
-        let mut request = Message::receive(self.0.0)?;
-        let header = &request.packet.header;
-        if header.msgh_id != 1
-            || header.msgh_size as usize != size_of::<mach_msg_header_t>()
-            || header.msgh_bits & MACH_MSGH_BITS_COMPLEX != 0
-            || header.msgh_bits & MACH_MSGH_BITS_REMOTE_MASK != MACH_MSG_TYPE_MOVE_SEND_ONCE
-            || header.msgh_remote_port == MACH_PORT_NULL
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid connection request",
-            ));
-        }
-        let (server, client) = UnixStream::pair()?;
-        for stream in [&server, &client] {
-            let capacity: libc::c_int = 65_536;
-            for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-                let result = unsafe {
-                    libc::setsockopt(
-                        stream.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        option,
-                        (&raw const capacity).cast(),
-                        size_of_val(&capacity) as libc::socklen_t,
-                    )
-                };
-                if result != 0 {
-                    return Err(io::Error::last_os_error());
+        loop {
+            let mut request = Message::receive(self.0.0)?;
+            let header = &request.packet.header;
+            if header.msgh_id != 1
+                || header.msgh_size as usize != size_of::<mach_msg_header_t>()
+                || header.msgh_bits & MACH_MSGH_BITS_COMPLEX != 0
+                || header.msgh_bits & MACH_MSGH_BITS_REMOTE_MASK != MACH_MSG_TYPE_MOVE_SEND_ONCE
+                || header.msgh_remote_port == MACH_PORT_NULL
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid connection request",
+                ));
+            }
+            let (server, client) = UnixStream::pair()?;
+            for stream in [&server, &client] {
+                let capacity: libc::c_int = 65_536;
+                for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                    let result = unsafe {
+                        libc::setsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            option,
+                            (&raw const capacity).cast(),
+                            size_of_val(&capacity) as libc::socklen_t,
+                        )
+                    };
+                    if result != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
             }
-        }
-        let mut file = MACH_PORT_NULL;
-        if unsafe { fileport_makeport(client.as_raw_fd(), &raw mut file) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let remote = mem::replace(&mut request.packet.header.msgh_remote_port, MACH_PORT_NULL);
-        Message {
-            packet: Packet {
-                header: mach_msg_header_t {
-                    msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0)
-                        | MACH_MSGH_BITS_COMPLEX,
-                    msgh_size: size_of::<Packet>() as u32,
-                    msgh_remote_port: remote,
-                    msgh_id: 2,
-                    ..Default::default()
+            let mut file = MACH_PORT_NULL;
+            if unsafe { fileport_makeport(client.as_raw_fd(), &raw mut file) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let remote = mem::replace(&mut request.packet.header.msgh_remote_port, MACH_PORT_NULL);
+            let result = Message {
+                packet: Packet {
+                    header: mach_msg_header_t {
+                        msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0)
+                            | MACH_MSGH_BITS_COMPLEX,
+                        msgh_size: size_of::<Packet>() as u32,
+                        msgh_remote_port: remote,
+                        msgh_id: 2,
+                        ..Default::default()
+                    },
+                    body: mach_msg_body_t {
+                        msgh_descriptor_count: 1,
+                    },
+                    file: mach_msg_port_descriptor_t::new(file, MACH_MSG_TYPE_MOVE_SEND),
                 },
-                body: mach_msg_body_t {
-                    msgh_descriptor_count: 1,
-                },
-                file: mach_msg_port_descriptor_t::new(file, MACH_MSG_TYPE_MOVE_SEND),
-            },
-            ..Default::default()
+                ..Default::default()
+            }
+            .send();
+            match result {
+                Ok(()) => return Ok(server),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
+                Err(error) => return Err(error),
+            }
         }
-        .send()?;
-        Ok(server)
     }
 }
 
