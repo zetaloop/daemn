@@ -1,113 +1,175 @@
 use std::{
-    io,
-    process::{Child, Command},
+    ffi::OsStr,
+    fs::File,
+    io::{self, PipeReader, PipeWriter},
+    path::Path,
+    process::{Command, ExitStatus},
 };
 
 #[cfg(windows)]
-windows_link::link!("ntdll.dll" "system" fn NtResumeProcess(process: windows_sys::Win32::Foundation::HANDLE) -> windows_sys::Win32::Foundation::NTSTATUS);
+use std::os::windows::io::OwnedHandle as OwnedResource;
+#[cfg(unix)]
+use std::os::{fd::OwnedFd as OwnedResource, unix::process::CommandExt};
 
-/// Creates a process detached from the caller's terminal session or Windows job.
-///
-/// On Windows, replaces Command's process creation flags.
-pub fn spawn(mut command: Command) -> io::Result<Child> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
-        // The callback executes after fork, where setsid and errno access are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
+/// Standard input or output for a background process.
+#[derive(Debug)]
+pub struct Stdio(Input);
+
+#[derive(Debug)]
+enum Input {
+    Null,
+    Inherit,
+    Handle(OwnedResource),
+}
+
+impl Stdio {
+    pub fn null() -> Self {
+        Self(Input::Null)
+    }
+    pub fn inherit() -> Self {
+        Self(Input::Inherit)
+    }
+}
+
+impl From<File> for Stdio {
+    fn from(file: File) -> Self {
+        Self(Input::Handle(file.into()))
+    }
+}
+impl From<PipeReader> for Stdio {
+    fn from(pipe: PipeReader) -> Self {
+        Self(Input::Handle(pipe.into()))
+    }
+}
+impl From<PipeWriter> for Stdio {
+    fn from(pipe: PipeWriter) -> Self {
+        Self(Input::Handle(pipe.into()))
+    }
+}
+impl From<OwnedResource> for Stdio {
+    fn from(handle: OwnedResource) -> Self {
+        Self(Input::Handle(handle))
+    }
+}
+
+/// Configuration consumed when creating a background process.
+#[derive(Debug)]
+pub struct Daemon {
+    command: Command,
+    stdio: [Stdio; 3],
+    #[cfg(windows)]
+    clear_env: bool,
+}
+
+impl Daemon {
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
+        Self {
+            command: Command::new(program),
+            stdio: std::array::from_fn(|_| Stdio::null()),
+            #[cfg(windows)]
+            clear_env: false,
+        }
+    }
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.command.arg(arg);
+        self
+    }
+    pub fn args(mut self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Self {
+        self.command.args(args);
+        self
+    }
+    pub fn current_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.command.current_dir(dir);
+        self
+    }
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.command.env(key, value);
+        self
+    }
+    pub fn envs(
+        mut self,
+        vars: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    ) -> Self {
+        self.command.envs(vars);
+        self
+    }
+    pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.command.env_remove(key);
+        self
+    }
+    pub fn env_clear(mut self) -> Self {
+        self.command.env_clear();
+        #[cfg(windows)]
+        {
+            self.clear_env = true;
+        }
+        self
+    }
+    pub fn stdin(mut self, input: impl Into<Stdio>) -> Self {
+        self.stdio[0] = input.into();
+        self
+    }
+    pub fn stdout(mut self, output: impl Into<Stdio>) -> Self {
+        self.stdio[1] = output.into();
+        self
+    }
+    pub fn stderr(mut self, output: impl Into<Stdio>) -> Self {
+        self.stdio[2] = output.into();
+        self
+    }
+    pub fn spawn(self) -> io::Result<Process> {
+        #[cfg(unix)]
+        {
+            let mut command = self.command;
+            let [stdin, stdout, stderr] = self.stdio.map(|stdio| match stdio.0 {
+                Input::Null => std::process::Stdio::null(),
+                Input::Inherit => std::process::Stdio::inherit(),
+                Input::Handle(handle) => handle.into(),
             });
+            command.stdin(stdin).stdout(stdout).stderr(stderr);
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Ok(Process {
+                inner: unix::Process::new(command.spawn()?)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            windows::spawn(self).map(|inner| Process { inner })
         }
     }
+}
+
+#[derive(Debug)]
+pub struct Process {
+    #[cfg(unix)]
+    inner: unix::Process,
     #[cfg(windows)]
-    let suspended = {
-        use std::{os::windows::process::CommandExt, ptr};
+    inner: windows::Process,
+}
 
-        use windows_sys::Win32::System::{
-            JobObjects::{
-                IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-                JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectExtendedLimitInformation, QueryInformationJobObject,
-            },
-            Threading::{
-                CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-                CREATE_SUSPENDED, GetCurrentProcess,
-            },
-        };
-
-        let mut flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-        let mut in_job = 0;
-        if unsafe { IsProcessInJob(GetCurrentProcess(), ptr::null_mut(), &raw mut in_job) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if in_job != 0 {
-            flags |= CREATE_SUSPENDED;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            if unsafe {
-                QueryInformationJobObject(
-                    ptr::null_mut(),
-                    JobObjectExtendedLimitInformation,
-                    (&raw mut info).cast(),
-                    size_of_val(&info) as u32,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let limits = info.BasicLimitInformation.LimitFlags;
-            if limits & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK == 0 {
-                if limits & JOB_OBJECT_LIMIT_BREAKAWAY_OK == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "the current Windows job forbids detached child processes",
-                    ));
-                }
-                flags |= CREATE_BREAKAWAY_FROM_JOB;
-            }
-        }
-        command.creation_flags(flags);
-        in_job != 0
-    };
-
-    let child = command.spawn()?;
-    #[cfg(windows)]
-    if suspended {
-        use std::{os::windows::io::AsRawHandle, ptr};
-
-        use windows_sys::Win32::{
-            Foundation::RtlNtStatusToDosError, System::JobObjects::IsProcessInJob,
-        };
-
-        // Breakaway can stop at an outer job; the suspended child has not run application code.
-        let mut in_job = 0;
-        let failure =
-            if unsafe { IsProcessInJob(child.as_raw_handle(), ptr::null_mut(), &raw mut in_job) }
-                == 0
-            {
-                Some(io::Error::last_os_error())
-            } else if in_job != 0 {
-                Some(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "an outer Windows job prevents detached child processes",
-                ))
-            } else {
-                let result = unsafe { NtResumeProcess(child.as_raw_handle()) };
-                (result < 0).then(|| {
-                    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(result) } as i32)
-                })
-            };
-        if let Some(error) = failure {
-            let mut child = child;
-            child.kill()?;
-            child.wait()?;
-            return Err(error);
-        }
+impl Process {
+    pub fn id(&self) -> u32 {
+        self.inner.id()
     }
-    Ok(child)
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.inner.try_wait()
+    }
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.inner.wait()
+    }
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.inner.kill()
+    }
 }

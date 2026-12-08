@@ -1,7 +1,4 @@
-use std::{
-    env, io,
-    process::{Command, Stdio},
-};
+use std::{env, io};
 
 fn main() -> io::Result<()> {
     let mut args = env::args();
@@ -15,13 +12,7 @@ fn main() -> io::Result<()> {
     let program = args
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing service program"))?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut stream = daemn::connect_or_spawn(&name, command)?;
+    let mut stream = daemn::connect_or_spawn(&name, daemn::Daemon::new(program).args(args))?;
     eprintln!("Connected to {name}");
     io::copy(&mut stream, &mut io::stdout())?;
     Ok(())

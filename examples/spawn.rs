@@ -1,7 +1,4 @@
-use std::{
-    env, io,
-    process::{Command, Stdio},
-};
+use std::{env, io};
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
@@ -11,13 +8,7 @@ fn main() -> io::Result<()> {
             "usage: spawn PROGRAM [ARGS...]",
         )
     })?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = daemn::spawn(command)?;
+    let child = daemn::Daemon::new(program).args(args).spawn()?;
     println!("{}", child.id());
     Ok(())
 }

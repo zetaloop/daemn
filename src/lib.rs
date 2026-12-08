@@ -9,7 +9,7 @@ mod process;
 mod service;
 mod user;
 
-pub use process::spawn;
+pub use process::{Daemon, Process, Stdio};
 pub use service::connect_or_spawn;
 pub use user::User;
 

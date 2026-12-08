@@ -1,8 +1,8 @@
-use std::{io, process::Command, sync::mpsc, thread, time::Duration};
+use std::{io, thread, time::Duration};
 
-use crate::{Stream, connect, listen, spawn};
+use crate::{Daemon, Stream, connect, listen};
 
-pub fn connect_or_spawn(name: &str, command: Command) -> io::Result<Stream> {
+pub fn connect_or_spawn(name: &str, daemon: Daemon) -> io::Result<Stream> {
     match connect(name) {
         Ok(stream) => return Ok(stream),
         Err(error) if unavailable(&error) => {}
@@ -38,29 +38,25 @@ pub fn connect_or_spawn(name: &str, command: Command) -> io::Result<Stream> {
         Err(error) => return Err(error),
     }
 
-    let mut child = spawn(command)?;
-    let (finished, exit) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = finished.send(child.wait());
-    });
+    let mut process = daemon.spawn()?;
     loop {
         match connect(name) {
             Ok(stream) => return Ok(stream),
             Err(error) if unavailable(&error) => {}
             Err(error) => return Err(error),
         }
-        match exit.recv_timeout(Duration::from_millis(10)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(result) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    format!("service process exited before connecting: {}", result?),
-                ));
+        if let Some(status) = process.try_wait()? {
+            match connect(name) {
+                Ok(stream) => return Ok(stream),
+                Err(error) if unavailable(&error) => {}
+                Err(error) => return Err(error),
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("process exit notification disconnected"));
-            }
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("service process exited before connecting: {status}"),
+            ));
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

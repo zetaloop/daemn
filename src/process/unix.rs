@@ -1,0 +1,185 @@
+use std::{
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    process::{Child, ExitStatus},
+    sync::Mutex,
+    thread,
+};
+
+#[derive(Debug)]
+pub(super) struct Process {
+    child: Option<Child>,
+    event: Option<OwnedFd>,
+}
+
+impl Process {
+    pub(super) fn new(mut child: Child) -> io::Result<Self> {
+        let event = match watch(child.id()) {
+            Ok(event) => event,
+            Err(error) => {
+                // A process that has already exited needs reaping, not an event registration.
+                if child.try_wait()?.is_some() {
+                    return Ok(Self {
+                        child: Some(child),
+                        event: None,
+                    });
+                }
+                child.kill()?;
+                child.wait()?;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            child: Some(child),
+            event: Some(event),
+        })
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
+    }
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().unwrap().try_wait()
+    }
+    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.as_mut().unwrap().wait()
+    }
+    pub(super) fn kill(&mut self) -> io::Result<()> {
+        self.child.as_mut().unwrap().kill()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+            _ => {}
+        }
+        let event = self
+            .event
+            .take()
+            .expect("running process has no exit event");
+        let mut worker = WORKER.lock().expect("reaper mutex poisoned");
+        if let Some(worker) = worker.as_mut() {
+            worker.children.push((child, event));
+            match worker.wake.write(&[1]) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("cannot wake process reaper: {error}"),
+            }
+        } else {
+            let (reader, writer) = UnixStream::pair().expect("cannot create reaper wakeup");
+            writer
+                .set_nonblocking(true)
+                .expect("cannot configure reaper wakeup");
+            reader
+                .set_nonblocking(true)
+                .expect("cannot configure reaper wakeup");
+            *worker = Some(Worker {
+                wake: writer,
+                children: vec![(child, event)],
+            });
+            thread::Builder::new()
+                .name("daemn-reaper".into())
+                .spawn(move || reap(reader))
+                .expect("cannot start process reaper");
+        }
+    }
+}
+
+struct Worker {
+    wake: UnixStream,
+    children: Vec<(Child, OwnedFd)>,
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+fn reap(mut wake: UnixStream) {
+    let mut children: Vec<(Child, OwnedFd)> = Vec::new();
+    loop {
+        {
+            let mut state = WORKER.lock().expect("reaper mutex poisoned");
+            children.append(&mut state.as_mut().unwrap().children);
+            if children.is_empty() {
+                *state = None;
+                return;
+            }
+        }
+        let mut descriptors: Vec<_> = std::iter::once(wake.as_raw_fd())
+            .chain(children.iter().map(|(_, event)| event.as_raw_fd()))
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("cannot observe process exits: {error}");
+        }
+        if descriptors[0].revents != 0 {
+            let mut buffer = [0; 256];
+            while matches!(wake.read(&mut buffer), Ok(1..)) {}
+        }
+        for index in (0..children.len()).rev() {
+            if descriptors[index + 1].revents != 0 {
+                let (mut child, _) = children.swap_remove(index);
+                match child.wait() {
+                    Ok(_) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+                    Err(error) => panic!("cannot reap process: {error}"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn watch(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let event = libc::kevent {
+        ident: pid as _,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    if unsafe {
+        libc::kevent(
+            fd.as_raw_fd(),
+            &event,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
