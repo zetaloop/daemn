@@ -39,6 +39,7 @@ struct Security(NonNull<std::ffi::c_void>);
 
 // The descriptor is immutable, owns its allocation, and is independent of the creating thread.
 unsafe impl Send for Security {}
+unsafe impl Sync for Security {}
 
 impl Security {
     fn new() -> io::Result<Self> {
@@ -72,8 +73,14 @@ impl Drop for Security {
 pub(crate) struct Listener {
     name: Vec<u16>,
     security: Security,
-    pending: OwnedHandle,
-    event: OwnedHandle,
+    state: Mutex<ListenerState>,
+    event: Mutex<OwnedHandle>,
+}
+
+#[derive(Debug)]
+struct ListenerState {
+    pending: Option<OwnedHandle>,
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -90,8 +97,11 @@ pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     Ok(Listener {
         name,
         security,
-        pending,
-        event: create_event()?,
+        state: Mutex::new(ListenerState {
+            pending: Some(pending),
+            closed: false,
+        }),
+        event: Mutex::new(create_event()?),
     })
 }
 
@@ -123,37 +133,67 @@ pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
 }
 
 impl Listener {
-    pub(crate) fn accept(&mut self) -> io::Result<crate::Stream> {
+    pub(crate) fn accept(&self) -> io::Result<crate::Stream> {
+        let event = self.event.lock().expect("listener event mutex poisoned");
         loop {
             let mut overlapped = OVERLAPPED {
-                hEvent: self.event.as_raw_handle(),
+                hEvent: event.as_raw_handle(),
                 ..Default::default()
             };
-            let connected =
-                unsafe { ConnectNamedPipe(self.pending.as_raw_handle(), &raw mut overlapped) };
-            let result = if connected != 0 {
-                Ok(())
-            } else {
-                let error = io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(code) if code == ERROR_PIPE_CONNECTED as i32 => Ok(()),
-                    Some(code) if code == ERROR_IO_PENDING as i32 => {
-                        finish(self.pending.as_raw_handle(), &mut overlapped).map(|_| ())
-                    }
-                    _ => Err(error),
+            let (handle, result) = {
+                let state = self.state.lock().expect("listener state mutex poisoned");
+                if state.closed {
+                    return Err(io::ErrorKind::NotConnected.into());
                 }
+                let handle = state.pending.as_ref().unwrap().as_raw_handle();
+                let result = if unsafe { ConnectNamedPipe(handle, &raw mut overlapped) } == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+                (handle, result)
             };
+            let result = result.or_else(|error| match error.raw_os_error() {
+                Some(code) if code == ERROR_PIPE_CONNECTED as i32 => Ok(()),
+                Some(code) if code == ERROR_IO_PENDING as i32 => {
+                    finish(handle, &mut overlapped).map(|_| ())
+                }
+                _ => Err(error),
+            });
+            let mut state = self.state.lock().expect("listener state mutex poisoned");
+            if state.closed {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             match result {
                 Ok(()) => {}
                 Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                    self.pending = create_pipe(&self.name, &self.security, false)?;
+                    state.pending = Some(create_pipe(&self.name, &self.security, false)?);
                     continue;
                 }
                 Err(error) => return Err(error),
             }
             let next = create_pipe(&self.name, &self.security, false)?;
-            return stream(std::mem::replace(&mut self.pending, next), true);
+            let accepted = state.pending.replace(next).unwrap();
+            return stream(accepted, true);
         }
+    }
+
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        {
+            let mut state = self.state.lock().expect("listener state mutex poisoned");
+            if !state.closed {
+                cancel(state.pending.as_ref().unwrap().as_raw_handle())?;
+                state.closed = true;
+            }
+        }
+        // The accept guard keeps the handle and OVERLAPPED alive through cancellation.
+        let _event = self.event.lock().expect("listener event mutex poisoned");
+        self.state
+            .lock()
+            .expect("listener state mutex poisoned")
+            .pending
+            .take();
+        Ok(())
     }
 }
 
@@ -225,17 +265,12 @@ impl Stream {
         let Some(handle) = handle else {
             return Ok(());
         };
-        let error = if unsafe { CancelIoEx(handle.as_raw_handle(), ptr::null()) } == 0 {
-            let error = io::Error::last_os_error();
-            (error.raw_os_error() != Some(ERROR_NOT_FOUND as i32)).then_some(error)
-        } else {
-            None
-        };
+        let result = cancel(handle.as_raw_handle());
         // Each I/O guard keeps its OVERLAPPED alive until the kernel reports completion.
         let _reader = self.reader.lock().expect("stream event mutex poisoned");
         let _writer = self.writer.lock().expect("stream event mutex poisoned");
         drop(handle);
-        error.map_or(Ok(()), Err)
+        result
     }
 }
 
@@ -290,6 +325,16 @@ impl Write for &Stream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn cancel(handle: HANDLE) -> io::Result<()> {
+    if unsafe { CancelIoEx(handle, ptr::null()) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn finish(handle: HANDLE, overlapped: &mut OVERLAPPED) -> io::Result<usize> {

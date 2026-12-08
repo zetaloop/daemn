@@ -12,7 +12,7 @@ An echo service, built as `worker`:
 use std::{io, thread};
 
 fn main() -> io::Result<()> {
-    let mut listener = daemn::listen("my-service")?;
+    let listener = daemn::listen("my-service")?;
     for stream in listener.incoming() {
         let (mut reader, mut writer) = stream?.split();
         thread::spawn(move || io::copy(&mut reader, &mut writer));

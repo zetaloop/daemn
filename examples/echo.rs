@@ -8,7 +8,7 @@ fn main() -> io::Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [mode, name] if mode == "listen" => {
-            let mut listener = daemn::listen(name)?;
+            let listener = daemn::listen(name)?;
             eprintln!("Listening on {name}");
             for stream in listener.incoming() {
                 let (mut reader, mut writer) = match stream {

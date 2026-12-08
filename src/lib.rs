@@ -92,12 +92,22 @@ fn validate_name(name: &str) -> io::Result<()> {
 }
 
 impl Listener {
-    pub fn accept(&mut self) -> io::Result<Stream> {
+    /// Returns [`io::ErrorKind::NotConnected`] when the listener is shut down.
+    pub fn accept(&self) -> io::Result<Stream> {
         self.inner.accept()
     }
 
-    pub fn incoming(&mut self) -> impl Iterator<Item = io::Result<Stream>> + '_ {
-        std::iter::repeat_with(|| self.accept())
+    /// Ends when the listener is shut down.
+    pub fn incoming(&self) -> impl Iterator<Item = io::Result<Stream>> + '_ {
+        std::iter::from_fn(|| match self.accept() {
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => None,
+            result => Some(result),
+        })
+    }
+
+    /// Stops listening and wakes blocked accepts. Accepted streams remain usable.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.inner.shutdown()
     }
 }
 

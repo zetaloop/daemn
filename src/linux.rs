@@ -5,6 +5,7 @@ use std::{
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
+    sync::{Mutex, RwLock},
 };
 
 use crate::User;
@@ -12,11 +13,17 @@ use crate::User;
 pub(crate) type Stream = UnixStream;
 
 #[derive(Debug)]
-pub(crate) struct Listener(UnixListener);
+pub(crate) struct Listener {
+    socket: RwLock<Option<UnixListener>>,
+    lifecycle: Mutex<()>,
+}
 
 pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     let address = SocketAddr::from_abstract_name(name)?;
-    UnixListener::bind_addr(&address).map(Listener)
+    Ok(Listener {
+        socket: RwLock::new(Some(UnixListener::bind_addr(&address)?)),
+        lifecycle: Mutex::new(()),
+    })
 }
 
 pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
@@ -25,8 +32,42 @@ pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
 }
 
 impl Listener {
-    pub(crate) fn accept(&mut self) -> io::Result<crate::Stream> {
-        self.0.accept().map(|(socket, _)| stream(socket))
+    pub(crate) fn accept(&self) -> io::Result<crate::Stream> {
+        let result = {
+            let lifecycle = self.lifecycle.lock().expect("listener mutex poisoned");
+            let socket = self.socket.read().expect("listener socket lock poisoned");
+            drop(lifecycle);
+            socket.as_ref().ok_or(io::ErrorKind::NotConnected)?.accept()
+        };
+        let _lifecycle = self.lifecycle.lock().expect("listener mutex poisoned");
+        if self
+            .socket
+            .read()
+            .expect("listener socket lock poisoned")
+            .is_none()
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        result.map(|(socket, _)| stream(socket))
+    }
+
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        // Existing accepts release their read guards before checking for closure.
+        let _lifecycle = self.lifecycle.lock().expect("listener mutex poisoned");
+        if let Some(socket) = self
+            .socket
+            .read()
+            .expect("listener socket lock poisoned")
+            .as_ref()
+            && unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) } == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.socket
+            .write()
+            .expect("listener socket lock poisoned")
+            .take();
+        Ok(())
     }
 }
 

@@ -6,6 +6,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
+    sync::Mutex,
 };
 
 use mach2::{
@@ -15,14 +16,16 @@ use mach2::{
         bootstrap_port, bootstrap_strerror,
     },
     kern_return::KERN_SUCCESS,
-    mach_port::{mach_port_allocate, mach_port_deallocate, mach_port_mod_refs},
+    mach_port::{
+        mach_port_allocate, mach_port_deallocate, mach_port_insert_right, mach_port_mod_refs,
+    },
     message::{
         MACH_MSG_MASK, MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND,
-        MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
-        MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX, MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_BODY_ERROR,
-        MACH_RCV_MSG, MACH_SEND_INVALID_DEST, MACH_SEND_MSG, audit_token_t, mach_msg,
-        mach_msg_audit_trailer_t, mach_msg_body_t, mach_msg_destroy, mach_msg_header_t,
-        mach_msg_port_descriptor_t,
+        MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND,
+        MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX,
+        MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_BODY_ERROR, MACH_RCV_MSG, MACH_SEND_INVALID_DEST,
+        MACH_SEND_MSG, audit_token_t, mach_msg, mach_msg_audit_trailer_t, mach_msg_body_t,
+        mach_msg_destroy, mach_msg_header_t, mach_msg_port_descriptor_t,
     },
     notify::MACH_NOTIFY_SEND_ONCE,
     port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t},
@@ -47,12 +50,17 @@ struct ReceiveRight(mach_port_t);
 
 impl Drop for ReceiveRight {
     fn drop(&mut self) {
-        unsafe {
-            mach_port_mod_refs(mach_task_self(), self.0, MACH_PORT_RIGHT_RECEIVE, -1);
-        }
+        self.release();
     }
 }
 
+impl ReceiveRight {
+    fn release(&self) -> i32 {
+        unsafe { mach_port_mod_refs(mach_task_self(), self.0, MACH_PORT_RIGHT_RECEIVE, -1) }
+    }
+}
+
+#[derive(Debug)]
 struct SendRight(mach_port_t);
 
 impl Drop for SendRight {
@@ -154,7 +162,10 @@ impl Drop for Message {
 }
 
 #[derive(Debug)]
-pub(crate) struct Listener(ReceiveRight);
+pub(crate) struct Listener {
+    receive: Mutex<Option<ReceiveRight>>,
+    name: SendRight,
+}
 
 pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     let name = name_c_string(name)?;
@@ -169,7 +180,17 @@ pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     if result != KERN_SUCCESS {
         return Err(bootstrap_error(result));
     }
-    Ok(Listener(ReceiveRight(port)))
+    let receive = ReceiveRight(port);
+    // A send right keeps the task-local name allocated while accepts race with shutdown.
+    let result =
+        unsafe { mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) };
+    if result != KERN_SUCCESS {
+        return Err(mach_error(result));
+    }
+    Ok(Listener {
+        receive: Mutex::new(Some(receive)),
+        name: SendRight(port),
+    })
 }
 
 pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
@@ -253,9 +274,22 @@ pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
 }
 
 impl Listener {
-    pub(crate) fn accept(&mut self) -> io::Result<crate::Stream> {
+    pub(crate) fn accept(&self) -> io::Result<crate::Stream> {
         loop {
-            let mut request = Message::receive(self.0.0)?;
+            if self
+                .receive
+                .lock()
+                .expect("listener mutex poisoned")
+                .is_none()
+            {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let request = Message::receive(self.name.0);
+            let receive = self.receive.lock().expect("listener mutex poisoned");
+            if receive.is_none() {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let mut request = request?;
             let header = &request.packet.header;
             if header.msgh_id != 1
                 || header.msgh_size as usize != size_of::<mach_msg_header_t>()
@@ -315,6 +349,18 @@ impl Listener {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        let mut receive = self.receive.lock().expect("listener mutex poisoned");
+        if let Some(right) = receive.as_ref() {
+            let result = right.release();
+            if result != KERN_SUCCESS {
+                return Err(mach_error(result));
+            }
+            let _ = ManuallyDrop::new(receive.take());
+        }
+        Ok(())
     }
 }
 
