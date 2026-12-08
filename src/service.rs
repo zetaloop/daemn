@@ -4,6 +4,7 @@ use crate::{Daemon, Process, Stream, connect, listen};
 
 /// Connects to `name`, coordinating a single cold start with `daemon` if unavailable.
 ///
+/// Cold starts use `daemn.<name>` in the same namespace to coordinate callers.
 /// Startup completes as soon as [`connect`] succeeds, so a service should finish
 /// initializing before calling [`listen`].
 pub fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
