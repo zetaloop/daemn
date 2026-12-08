@@ -179,6 +179,9 @@ impl Process {
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.inner.try_wait()
     }
+    pub(crate) fn wait_for_exit(&mut self, timeout_ms: u16) -> io::Result<Option<ExitStatus>> {
+        self.inner.poll(timeout_ms.into())
+    }
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.inner.wait()
     }

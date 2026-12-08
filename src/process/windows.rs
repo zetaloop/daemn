@@ -266,7 +266,7 @@ impl Process {
     pub(super) fn id(&self) -> u32 {
         self.pid
     }
-    fn poll(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+    pub(super) fn poll(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
         if self.status.is_some() {
             return Ok(self.status);
         }

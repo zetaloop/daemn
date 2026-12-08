@@ -1,4 +1,4 @@
-use std::{io, thread, time::Duration};
+use std::{io, thread};
 
 use crate::{Daemon, Process, Stream, connect, listen};
 
@@ -70,8 +70,7 @@ pub fn activate_with(
     on_missing()
 }
 
-/// Polls [`connect`] every 10 ms until connected or `process` exits, without
-/// acquiring the startup reservation.
+/// Waits for a service connection without acquiring the startup reservation. Checks `process` for early exit between connection attempts.
 pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
     loop {
         match connect(name) {
@@ -79,7 +78,7 @@ pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream>
             Err(error) if unavailable(&error) => {}
             Err(error) => return Err(error),
         }
-        if let Some(status) = process.try_wait()? {
+        if let Some(status) = process.wait_for_exit(10)? {
             match connect(name) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if unavailable(&error) => {}
@@ -90,7 +89,6 @@ pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream>
                 format!("service process exited before connecting: {status}"),
             ));
         }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

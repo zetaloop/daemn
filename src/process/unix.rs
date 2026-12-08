@@ -44,6 +44,22 @@ impl Process {
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.as_mut().unwrap().try_wait()
     }
+    pub(super) fn poll(&mut self, timeout_ms: i32) -> io::Result<Option<ExitStatus>> {
+        if let Some(event) = &self.event {
+            let mut fd = libc::pollfd {
+                fd: event.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&raw mut fd, 1, timeout_ms) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        self.try_wait()
+    }
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.as_mut().unwrap().wait()
     }
