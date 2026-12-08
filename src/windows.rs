@@ -18,12 +18,13 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
         FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        WriteFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE,
+            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+            GetNamedPipeServerProcessId, NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE,
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             WaitNamedPipeW,
         },
@@ -94,7 +95,7 @@ pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     })
 }
 
-pub(crate) fn connect(name: &str) -> io::Result<Stream> {
+pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
     let name = wide(&format!(r"\\.\pipe\{name}"));
     loop {
         let handle = unsafe {
@@ -104,12 +105,12 @@ pub(crate) fn connect(name: &str) -> io::Result<Stream> {
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 ptr::null_mut(),
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            return Stream::new(unsafe { OwnedHandle::from_raw_handle(handle) });
+            return stream(unsafe { OwnedHandle::from_raw_handle(handle) }, false);
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
@@ -122,7 +123,7 @@ pub(crate) fn connect(name: &str) -> io::Result<Stream> {
 }
 
 impl Listener {
-    pub(crate) fn accept(&mut self) -> io::Result<Stream> {
+    pub(crate) fn accept(&mut self) -> io::Result<crate::Stream> {
         loop {
             let mut overlapped = OVERLAPPED {
                 hEvent: self.event.as_raw_handle(),
@@ -151,20 +152,43 @@ impl Listener {
                 Err(error) => return Err(error),
             }
             let next = create_pipe(&self.name, &self.security, false)?;
-            return Stream::new(std::mem::replace(&mut self.pending, next));
+            return stream(std::mem::replace(&mut self.pending, next), true);
         }
     }
 }
 
-impl Stream {
-    fn new(handle: OwnedHandle) -> io::Result<Self> {
-        Ok(Self {
+fn stream(handle: OwnedHandle, server: bool) -> io::Result<crate::Stream> {
+    let raw = handle.as_raw_handle();
+    let mut pid = 0;
+    let success = unsafe {
+        if server {
+            GetNamedPipeClientProcessId(raw, &raw mut pid)
+        } else {
+            GetNamedPipeServerProcessId(raw, &raw mut pid)
+        }
+    };
+    let pid = if success == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(pid)
+    };
+    let user = if server {
+        crate::User::pipe_client(raw)
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    };
+    Ok(crate::Stream::new(
+        Stream {
             handle: Mutex::new(Some(handle)),
             reader: Mutex::new(create_event()?),
             writer: Mutex::new(create_event()?),
-        })
-    }
+        },
+        pid,
+        user,
+    ))
+}
 
+impl Stream {
     fn transfer(
         &self,
         event: &Mutex<OwnedHandle>,

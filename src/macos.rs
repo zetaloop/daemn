@@ -20,8 +20,9 @@ use mach2::{
         MACH_MSG_MASK, MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND,
         MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
         MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX, MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_BODY_ERROR,
-        MACH_RCV_MSG, MACH_SEND_INVALID_DEST, MACH_SEND_MSG, mach_msg, mach_msg_body_t,
-        mach_msg_destroy, mach_msg_header_t, mach_msg_port_descriptor_t, mach_msg_trailer_t,
+        MACH_RCV_MSG, MACH_SEND_INVALID_DEST, MACH_SEND_MSG, audit_token_t, mach_msg,
+        mach_msg_audit_trailer_t, mach_msg_body_t, mach_msg_destroy, mach_msg_header_t,
+        mach_msg_port_descriptor_t,
     },
     notify::MACH_NOTIFY_SEND_ONCE,
     port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t},
@@ -29,6 +30,12 @@ use mach2::{
 };
 
 pub(crate) type Stream = UnixStream;
+
+#[link(name = "bsm")]
+unsafe extern "C" {
+    fn audit_token_to_euid(token: audit_token_t) -> libc::uid_t;
+    fn audit_token_to_pid(token: audit_token_t) -> libc::pid_t;
+}
 
 unsafe extern "C" {
     fn fileport_makeport(fd: libc::c_int, port: *mut mach_port_t) -> libc::c_int;
@@ -68,7 +75,7 @@ struct Packet {
 #[derive(Default)]
 struct Message {
     packet: Packet,
-    trailer: mach_msg_trailer_t,
+    trailer: mach_msg_audit_trailer_t,
 }
 
 impl Message {
@@ -77,7 +84,7 @@ impl Message {
         let result = unsafe {
             mach_msg(
                 &raw mut message.packet.header,
-                MACH_RCV_MSG,
+                MACH_RCV_MSG | (3 << 24), // MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT)
                 0,
                 size_of::<Self>() as u32,
                 port,
@@ -92,6 +99,31 @@ impl Message {
             return Err(mach_error(result));
         }
         Ok(ManuallyDrop::into_inner(message))
+    }
+
+    fn stream(&self, socket: UnixStream) -> crate::Stream {
+        // The kernel appends the trailer to the actual message (the request only has a header).
+        let offset = (self.packet.header.msgh_size as usize).next_multiple_of(4);
+        if offset <= size_of::<Self>() - size_of::<mach_msg_audit_trailer_t>() {
+            let trailer = unsafe {
+                std::ptr::from_ref(self)
+                    .byte_add(offset)
+                    .cast::<mach_msg_audit_trailer_t>()
+                    .read_unaligned()
+            };
+            if trailer.msgh_trailer_type == 0
+                && trailer.msgh_trailer_size as usize >= size_of_val(&trailer)
+            {
+                let pid = unsafe { audit_token_to_pid(trailer.msgh_audit) };
+                let uid = unsafe { audit_token_to_euid(trailer.msgh_audit) };
+                return crate::Stream::new(socket, Ok(pid as u32), Ok(crate::User(uid)));
+            }
+        }
+        crate::Stream::new(
+            socket,
+            Err(io::ErrorKind::InvalidData.into()),
+            Err(io::ErrorKind::InvalidData.into()),
+        )
     }
 
     fn send(mut self) -> io::Result<()> {
@@ -140,7 +172,7 @@ pub(crate) fn listen(name: &str) -> io::Result<Listener> {
     Ok(Listener(ReceiveRight(port)))
 }
 
-pub(crate) fn connect(name: &str) -> io::Result<Stream> {
+pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
     let service = look_up(&name_c_string(name)?)?;
     let mut port = MACH_PORT_NULL;
     let result =
@@ -217,11 +249,11 @@ pub(crate) fn connect(name: &str) -> io::Result<Stream> {
             "connection descriptor is not a Unix stream",
         ));
     }
-    Ok(UnixStream::from(fd))
+    Ok(response.stream(UnixStream::from(fd)))
 }
 
 impl Listener {
-    pub(crate) fn accept(&mut self) -> io::Result<Stream> {
+    pub(crate) fn accept(&mut self) -> io::Result<crate::Stream> {
         loop {
             let mut request = Message::receive(self.0.0)?;
             let header = &request.packet.header;
@@ -278,7 +310,7 @@ impl Listener {
             }
             .send();
             match result {
-                Ok(()) => return Ok(server),
+                Ok(()) => return Ok(request.stream(server)),
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                 Err(error) => return Err(error),
             }

@@ -7,9 +7,11 @@ use std::{
 
 mod process;
 mod service;
+mod user;
 
 pub use process::spawn;
 pub use service::connect_or_spawn;
+pub use user::User;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -31,7 +33,14 @@ pub struct Listener {
 
 #[derive(Debug)]
 pub struct Stream {
-    inner: Arc<sys::Stream>,
+    inner: Arc<Connection>,
+}
+
+#[derive(Debug)]
+struct Connection {
+    socket: sys::Stream,
+    pid: io::Result<u32>,
+    user: io::Result<User>,
 }
 
 #[derive(Debug)]
@@ -49,7 +58,7 @@ pub fn listen(name: &str) -> io::Result<Listener> {
 
 pub fn connect(name: &str) -> io::Result<Stream> {
     validate_name(name)?;
-    sys::connect(name).map(Stream::new)
+    sys::connect(name)
 }
 
 fn validate_name(name: &str) -> io::Result<()> {
@@ -64,7 +73,7 @@ fn validate_name(name: &str) -> io::Result<()> {
 
 impl Listener {
     pub fn accept(&mut self) -> io::Result<Stream> {
-        self.inner.accept().map(Stream::new)
+        self.inner.accept()
     }
 
     pub fn incoming(&mut self) -> impl Iterator<Item = io::Result<Stream>> + '_ {
@@ -73,10 +82,18 @@ impl Listener {
 }
 
 impl Stream {
-    fn new(inner: sys::Stream) -> Self {
+    fn new(socket: sys::Stream, pid: io::Result<u32>, user: io::Result<User>) -> Self {
         Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(Connection { socket, pid, user }),
         }
+    }
+
+    pub fn peer_pid(&self) -> io::Result<u32> {
+        self.inner.pid.as_ref().copied().map_err(copy_error)
+    }
+
+    pub fn peer_user(&self) -> io::Result<User> {
+        self.inner.user.as_ref().cloned().map_err(copy_error)
     }
 
     /// The connection stays open until both halves are dropped or shutdown is called.
@@ -91,16 +108,24 @@ impl Stream {
     pub fn shutdown(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            self.inner.shutdown(std::net::Shutdown::Both)
+            self.inner.socket.shutdown(std::net::Shutdown::Both)
         }
         #[cfg(windows)]
         {
-            self.inner.shutdown()
+            self.inner.socket.shutdown()
         }
     }
 }
 
 impl ReadHalf {
+    pub fn peer_pid(&self) -> io::Result<u32> {
+        self.0.peer_pid()
+    }
+
+    pub fn peer_user(&self) -> io::Result<User> {
+        self.0.peer_user()
+    }
+
     pub fn reunite(self, writer: WriteHalf) -> Result<Stream, (Self, WriteHalf)> {
         if Arc::ptr_eq(&self.0.inner, &writer.0.inner) {
             Ok(self.0)
@@ -116,19 +141,33 @@ impl ReadHalf {
 }
 
 impl WriteHalf {
+    pub fn peer_pid(&self) -> io::Result<u32> {
+        self.0.peer_pid()
+    }
+
+    pub fn peer_user(&self) -> io::Result<User> {
+        self.0.peer_user()
+    }
+
     /// Shuts down the entire connection, including its reading side.
     pub fn shutdown(&self) -> io::Result<()> {
         self.0.shutdown()
     }
 }
 
+fn copy_error(error: &io::Error) -> io::Error {
+    error
+        .raw_os_error()
+        .map_or_else(|| error.kind().into(), io::Error::from_raw_os_error)
+}
+
 impl Read for &Stream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.inner.as_ref().read(buffer)
+        (&self.inner.socket).read(buffer)
     }
 
     fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.inner.as_ref().read_vectored(buffers)
+        (&self.inner.socket).read_vectored(buffers)
     }
 }
 
@@ -144,15 +183,15 @@ impl Read for Stream {
 
 impl Write for &Stream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.inner.as_ref().write(buffer)
+        (&self.inner.socket).write(buffer)
     }
 
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.inner.as_ref().write_vectored(buffers)
+        (&self.inner.socket).write_vectored(buffers)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.as_ref().flush()
+        (&self.inner.socket).flush()
     }
 }
 
