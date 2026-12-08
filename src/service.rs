@@ -10,25 +10,38 @@ pub fn connect_or_spawn(name: &str, daemon: Daemon) -> io::Result<Stream> {
     }
 
     let coordination = format!("daemn.{name}");
-    let _listener = match listen(&coordination) {
-        Ok(listener) => listener,
-        // Windows reports an existing first pipe instance as AccessDenied.
-        Err(error)
-            if error.kind() == io::ErrorKind::AddrInUse
-                || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
-        {
-            match connect(&coordination) {
-                Ok(mut stream) => match io::copy(&mut stream, &mut io::sink()) {
-                    Ok(_) => {}
-                    Err(error) if disconnected(&error) => {}
+    let _listener = loop {
+        match listen(&coordination) {
+            Ok(listener) => break listener,
+            // Windows reports an existing first pipe instance as AccessDenied.
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                match connect(&coordination) {
+                    Ok(mut stream) => match io::copy(&mut stream, &mut io::sink()) {
+                        Ok(_) => {}
+                        Err(error) if disconnected(&error) => {}
+                        Err(error) => return Err(error),
+                    },
+                    // A name can be bound before its owner has started listening.
+                    Err(connect_error)
+                        if error.kind() == io::ErrorKind::AddrInUse
+                            && matches!(
+                                connect_error.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                            ) =>
+                    {
+                        thread::yield_now();
+                        continue;
+                    }
+                    Err(error) if unavailable(&error) || disconnected(&error) => {}
                     Err(error) => return Err(error),
-                },
-                Err(error) if unavailable(&error) || disconnected(&error) => {}
-                Err(error) => return Err(error),
+                }
+                return connect(name);
             }
-            return connect(name);
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
 
     // A previous owner may have completed startup before this caller acquired the name.
