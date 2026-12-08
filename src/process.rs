@@ -16,7 +16,6 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-/// Standard input or output for a background process.
 #[derive(Debug)]
 pub struct Stdio(Input);
 
@@ -31,6 +30,11 @@ impl Stdio {
     pub fn null() -> Self {
         Self(Input::Null)
     }
+
+    /// Inherits the corresponding standard stream from the caller.
+    ///
+    /// On Windows, only redirectable handles such as files and pipes can be
+    /// inherited across detached creation; raw console handles return an error.
     pub fn inherit() -> Self {
         Self(Input::Inherit)
     }
@@ -57,7 +61,12 @@ impl From<OwnedResource> for Stdio {
     }
 }
 
-/// Configuration consumed when creating a background process.
+/// Builder for a detached background process.
+///
+/// Inherits the caller's environment and working directory by default, while
+/// connecting standard input, output, and error to the null device. The spawned
+/// process is detached from the caller's terminal session and any inherited
+/// Windows Jobs; [`Daemon::spawn`] returns an error if detachment is blocked.
 #[derive(Debug)]
 pub struct Daemon {
     command: Command,
@@ -151,6 +160,10 @@ impl Daemon {
     }
 }
 
+/// Handle to a spawned background process.
+///
+/// Dropping `Process` detaches the handle and leaves the process running
+/// without leaving a zombie process.
 #[derive(Debug)]
 pub struct Process {
     #[cfg(unix)]

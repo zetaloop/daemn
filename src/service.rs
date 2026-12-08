@@ -2,11 +2,19 @@ use std::{io, thread, time::Duration};
 
 use crate::{Daemon, Process, Stream, connect, listen};
 
+/// Connects to `name`, coordinating a single cold start with `daemon` if unavailable.
+///
+/// Startup completes as soon as [`connect`] succeeds, so a service should finish
+/// initializing before calling [`listen`].
 pub fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
     activate_with(name, || wait_for_service(name, &mut daemon.spawn()?))
 }
 
-/// Connects to the service or obtains the connection from `on_missing` while holding the startup reservation.
+/// Connects to `name`, or runs `on_missing` while holding the `daemn.<name>` startup reservation.
+///
+/// Concurrent callers wait for the reservation to release and then attempt one
+/// connection to `name`. If the initiating caller exits early, the reservation
+/// is released.
 pub fn activate_with(
     name: &str,
     on_missing: impl FnOnce() -> io::Result<Stream>,
@@ -62,7 +70,8 @@ pub fn activate_with(
     on_missing()
 }
 
-/// Waits for a service connection, checking the process between connection attempts.
+/// Polls [`connect`] every 10 ms until connected or `process` exits, without
+/// acquiring the startup reservation.
 pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
     loop {
         match connect(name) {

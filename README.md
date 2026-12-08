@@ -24,13 +24,10 @@ fn main() -> io::Result<()> {
 Connect to it, starting `worker` when needed:
 
 ```rust,no_run
-use std::{
-    io::{self, Read, Write},
-    process::Command,
-};
+use std::io::{self, Read, Write};
 
 fn main() -> io::Result<()> {
-    let mut stream = daemn::connect_or_spawn("my-service", Command::new("worker"))?;
+    let mut stream = daemn::activate("my-service", daemn::Daemon::new("worker"))?;
     stream.write_all(b"hello")?;
     let mut reply = [0; 5];
     stream.read_exact(&mut reply)?;
@@ -38,11 +35,9 @@ fn main() -> io::Result<()> {
 }
 ```
 
-`connect(name)` connects to an existing service. `spawn(command)` starts a detached process and returns a standard `Child`.
+`connect` connects to an existing service without starting one. `Daemon::new(program).spawn()` starts an independent background process and returns a `Process`.
 
-Streams implement `Read` and `Write`. `split()` provides owned read and write halves; `shutdown()` shuts down both directions.
-
-[Examples](examples) · [Platform and lifecycle details](docs/behavior.md)
+[Examples](examples)
 
 ## License
 

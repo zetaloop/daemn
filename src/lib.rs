@@ -1,4 +1,18 @@
-#![doc = include_str!("../README.md")]
+//! Local named IPC and detached background processes.
+//!
+//! Endpoints are addressed by name in each platform's native namespace without
+//! socket files or reserved ports:
+//!
+//! | Platform | Namespace | Transport |
+//! |---|---|---|
+//! | macOS | Mach bootstrap domain | Unix socket pair transferred over `fileport` |
+//! | Linux | Network namespace | Abstract Unix stream |
+//! | Windows | Local named-pipe namespace | Overlapped byte-mode pipe |
+//!
+//! Local processes in the same native namespace can connect to each other's
+//! endpoints. On macOS, user and GUI domains share Mach names within an account
+//! while separate accounts have separate domains; system daemons are visible
+//! across user domains.
 
 use std::{
     io::{self, IoSlice, IoSliceMut, Read, Write},
@@ -49,6 +63,11 @@ pub struct ReadHalf(Stream);
 #[derive(Debug)]
 pub struct WriteHalf(Stream);
 
+/// Binds `name` verbatim in the platform's native namespace.
+///
+/// Dropping the returned [`Listener`] leaves accepted streams usable. On
+/// Windows, existing pipe instances keep `name` occupied until their handles
+/// close.
 pub fn listen(name: &str) -> io::Result<Listener> {
     validate_name(name)?;
     Ok(Listener {
@@ -56,6 +75,7 @@ pub fn listen(name: &str) -> io::Result<Listener> {
     })
 }
 
+/// Connects to an existing endpoint without starting a process.
 pub fn connect(name: &str) -> io::Result<Stream> {
     validate_name(name)?;
     sys::connect(name)
@@ -88,15 +108,25 @@ impl Stream {
         }
     }
 
+    /// Returns the peer's process ID at the time the connection was established.
     pub fn peer_pid(&self) -> io::Result<u32> {
         self.inner.pid.as_ref().copied().map_err(copy_error)
     }
 
+    /// Returns the peer's OS account at the time the connection was established.
+    ///
+    /// On Windows, this is available only on accepted server streams when the
+    /// client supplies a static security context (as [`connect`] does), and
+    /// returns [`io::ErrorKind::Unsupported`] on client streams.
     pub fn peer_user(&self) -> io::Result<User> {
         self.inner.user.as_ref().cloned().map_err(copy_error)
     }
 
-    /// The connection stays open until both halves are dropped or shutdown is called.
+    /// Splits the stream into owned read and write halves sharing the connection.
+    ///
+    /// Dropping one half does not close that direction or send EOF; the
+    /// connection stays open until all halves are dropped or [`Stream::shutdown`]
+    /// is called.
     pub fn split(self) -> (ReadHalf, WriteHalf) {
         let reader = Self {
             inner: Arc::clone(&self.inner),
@@ -104,7 +134,7 @@ impl Stream {
         (ReadHalf(reader), WriteHalf(self))
     }
 
-    /// Shuts down both directions and wakes blocked reads and writes.
+    /// Closes both directions of the connection and wakes blocked reads and writes.
     pub fn shutdown(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -134,7 +164,7 @@ impl ReadHalf {
         }
     }
 
-    /// Shuts down the entire connection, including its writing side.
+    /// Closes both directions of the underlying connection.
     pub fn shutdown(&self) -> io::Result<()> {
         self.0.shutdown()
     }
@@ -149,7 +179,7 @@ impl WriteHalf {
         self.0.peer_user()
     }
 
-    /// Shuts down the entire connection, including its reading side.
+    /// Closes both directions of the underlying connection.
     pub fn shutdown(&self) -> io::Result<()> {
         self.0.shutdown()
     }

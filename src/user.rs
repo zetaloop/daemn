@@ -1,6 +1,9 @@
 use std::fmt;
 
-/// An operating system account, identified by its Unix UID or Windows SID.
+/// An operating system account, formatted as a decimal UID on Unix or a string SID on Windows.
+///
+/// Parsing via [`FromStr`](std::str::FromStr) does not query account directories or require the
+/// account to be logged in; use [`User::from_name`] to resolve an account name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct User(#[cfg(unix)] pub(crate) libc::uid_t, #[cfg(windows)] String);
 
