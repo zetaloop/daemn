@@ -3,6 +3,7 @@ name = "daemn"
 version = "0.1.0"
 edition = "2024"
 description = "Native local IPC and daemon processes"
+repository = "https://github.com/zetaloop/daemn"
 license = "MIT"
 
 [lints.rust]
