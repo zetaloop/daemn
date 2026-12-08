@@ -12,7 +12,7 @@ fn main() -> io::Result<()> {
     let program = args
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing service program"))?;
-    let mut stream = daemn::connect_or_spawn(&name, daemn::Daemon::new(program).args(args))?;
+    let mut stream = daemn::activate(&name, daemn::Daemon::new(program).args(args))?;
     eprintln!("Connected to {name}");
     io::copy(&mut stream, &mut io::stdout())?;
     Ok(())

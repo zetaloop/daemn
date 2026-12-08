@@ -10,7 +10,7 @@ mod service;
 mod user;
 
 pub use process::{Daemon, Process, Stdio};
-pub use service::connect_or_spawn;
+pub use service::{activate, activate_with, wait_for_service};
 pub use user::User;
 
 #[cfg(target_os = "linux")]

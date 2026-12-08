@@ -1,8 +1,16 @@
 use std::{io, thread, time::Duration};
 
-use crate::{Daemon, Stream, connect, listen};
+use crate::{Daemon, Process, Stream, connect, listen};
 
-pub fn connect_or_spawn(name: &str, daemon: Daemon) -> io::Result<Stream> {
+pub fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
+    activate_with(name, || wait_for_service(name, &mut daemon.spawn()?))
+}
+
+/// Connects to the service or obtains the connection from `on_missing` while holding the startup reservation.
+pub fn activate_with(
+    name: &str,
+    on_missing: impl FnOnce() -> io::Result<Stream>,
+) -> io::Result<Stream> {
     match connect(name) {
         Ok(stream) => return Ok(stream),
         Err(error) if unavailable(&error) => {}
@@ -51,7 +59,11 @@ pub fn connect_or_spawn(name: &str, daemon: Daemon) -> io::Result<Stream> {
         Err(error) => return Err(error),
     }
 
-    let mut process = daemon.spawn()?;
+    on_missing()
+}
+
+/// Waits for a service connection, checking the process between connection attempts.
+pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
     loop {
         match connect(name) {
             Ok(stream) => return Ok(stream),
