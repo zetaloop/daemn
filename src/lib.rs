@@ -101,6 +101,14 @@ impl Stream {
 }
 
 impl ReadHalf {
+    pub fn reunite(self, writer: WriteHalf) -> Result<Stream, (Self, WriteHalf)> {
+        if Arc::ptr_eq(&self.0.inner, &writer.0.inner) {
+            Ok(self.0)
+        } else {
+            Err((self, writer))
+        }
+    }
+
     /// Shuts down the entire connection, including its writing side.
     pub fn shutdown(&self) -> io::Result<()> {
         self.0.shutdown()
