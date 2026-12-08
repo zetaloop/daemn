@@ -35,7 +35,7 @@ fn main() -> io::Result<()> {
 }
 ```
 
-`connect` connects to an existing service without starting one. `Daemon::new(program).spawn()` starts an independent background process and returns a `Process`.
+`activate` coordinates a single cold start across concurrent callers; `connect` connects to an existing service without starting one. `Daemon` spawns a background process detached from terminal sessions and inherited Windows Jobs, and `Stream` exposes peer PID and OS account identity.
 
 [Examples](examples)
 
