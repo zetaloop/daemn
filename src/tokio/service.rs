@@ -6,9 +6,9 @@ use ::tokio::{
     time::timeout,
 };
 
-use super::{Join, available, coordination_name, drained, exited, join, occupied};
+use super::{Join, available, coordination_name, drained, exited, join, reserve};
 use crate::{
-    Daemon, Process, listen,
+    Daemon, Process,
     tokio::{RETRY, Stream, connect},
 };
 
@@ -40,19 +40,18 @@ where
     }
 
     let coordination = coordination_name(name);
-    let _listener = loop {
-        match listen(&coordination) {
-            Ok(listener) => break listener,
-            Err(error) if occupied(&error) => match join(error, connect(&coordination).await)? {
+    let Some(_listener) = reserve(&coordination)? else {
+        loop {
+            match join(&coordination, connect(&coordination).await)? {
                 Join::Binding => yield_now().await,
                 Join::Connected(mut stream) => {
                     drained(copy(&mut stream, &mut sink()).await)?;
-                    return connect(name).await;
+                    break;
                 }
-                Join::Finished => return connect(name).await,
-            },
-            Err(error) => return Err(error),
+                Join::Finished => break,
+            }
         }
+        return connect(name).await;
     };
     if let Some(stream) = available(connect(name).await)? {
         return Ok(stream);

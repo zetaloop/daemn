@@ -1,6 +1,6 @@
 use std::{io, process::ExitStatus, thread};
 
-use crate::{Daemon, Process, Stream, connect, listen};
+use crate::{Daemon, Listener, Process, Stream, connect, listen};
 
 pub(crate) const RETRY_MS: u16 = 10;
 
@@ -31,19 +31,18 @@ pub fn activate_with(
     }
 
     let coordination = coordination_name(name);
-    let _listener = loop {
-        match listen(&coordination) {
-            Ok(listener) => break listener,
-            Err(error) if occupied(&error) => match join(error, connect(&coordination))? {
+    let Some(_listener) = reserve(&coordination)? else {
+        loop {
+            match join(&coordination, connect(&coordination))? {
                 Join::Binding => thread::yield_now(),
                 Join::Connected(mut stream) => {
                     drained(io::copy(&mut stream, &mut io::sink()))?;
-                    return connect(name);
+                    break;
                 }
-                Join::Finished => return connect(name),
-            },
-            Err(error) => return Err(error),
+                Join::Finished => break,
+            }
         }
+        return connect(name);
     };
 
     // A previous owner may have completed startup before this caller acquired the name.
@@ -74,10 +73,15 @@ fn available<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn occupied(error: &io::Error) -> bool {
-    // Windows reports an existing first pipe instance as AccessDenied.
-    error.kind() == io::ErrorKind::AddrInUse
-        || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+fn reserve(name: &str) -> io::Result<Option<Listener>> {
+    match listen(name) {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(None),
+        // Windows reports an existing first pipe instance as AccessDenied.
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 enum Join<T> {
@@ -86,16 +90,14 @@ enum Join<T> {
     Finished,
 }
 
-fn join<T>(occupied: io::Error, result: io::Result<T>) -> io::Result<Join<T>> {
+fn join<T>(name: &str, result: io::Result<T>) -> io::Result<Join<T>> {
     match result {
         Ok(stream) => Ok(Join::Connected(stream)),
-        // A name can be bound before its owner has started listening.
+        // Linux refuses connections both between bind and listen and after the owner exits.
         Err(error)
-            if occupied.kind() == io::ErrorKind::AddrInUse
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) =>
+            if cfg!(target_os = "linux")
+                && error.kind() == io::ErrorKind::ConnectionRefused
+                && reserve(name)?.is_none() =>
         {
             Ok(Join::Binding)
         }
