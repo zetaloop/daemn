@@ -34,6 +34,10 @@ use windows_sys::Win32::{
 
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
 
+#[cfg(feature = "tokio")]
+#[path = "tokio/windows.rs"]
+pub(crate) mod asynchronous;
+
 #[derive(Debug)]
 struct Security(NonNull<std::ffi::c_void>);
 

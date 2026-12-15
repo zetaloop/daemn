@@ -21,6 +21,8 @@ use std::{
 
 mod process;
 mod service;
+#[cfg(feature = "tokio")]
+pub mod tokio;
 mod user;
 
 pub use process::{Daemon, Process, Stdio};

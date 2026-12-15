@@ -18,3 +18,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.7.0"
+
+[dependencies]
+tokio = { version = "1.54.1", features = ["net", "time", "sync", "io-util", "rt", "macros"], optional = true }
+
+[features]
+tokio = ["dep:tokio"]
