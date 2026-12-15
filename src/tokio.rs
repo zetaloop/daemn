@@ -13,9 +13,11 @@ use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::{User, copy_error};
 
 mod endpoint;
+pub use crate::service::asynchronous::{activate, activate_with, wait_for_service};
 pub use endpoint::{Listener, connect, listen};
 
-pub(crate) const RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+pub(crate) const RETRY: std::time::Duration =
+    std::time::Duration::from_millis(crate::service::RETRY_MS as u64);
 
 #[cfg(unix)]
 pub(crate) mod unix;

@@ -1,6 +1,12 @@
-use std::{io, thread};
+use std::{io, process::ExitStatus, thread};
 
 use crate::{Daemon, Process, Stream, connect, listen};
+
+pub(crate) const RETRY_MS: u16 = 10;
+
+#[cfg(feature = "tokio")]
+#[path = "tokio/service.rs"]
+pub(crate) mod asynchronous;
 
 /// Connects to `name`, coordinating a single cold start with `daemon` if unavailable.
 ///
@@ -20,77 +26,97 @@ pub fn activate_with(
     name: &str,
     on_missing: impl FnOnce() -> io::Result<Stream>,
 ) -> io::Result<Stream> {
-    match connect(name) {
-        Ok(stream) => return Ok(stream),
-        Err(error) if unavailable(&error) => {}
-        Err(error) => return Err(error),
+    if let Some(stream) = available(connect(name))? {
+        return Ok(stream);
     }
 
-    let coordination = format!("daemn.{name}");
+    let coordination = coordination_name(name);
     let _listener = loop {
         match listen(&coordination) {
             Ok(listener) => break listener,
-            // Windows reports an existing first pipe instance as AccessDenied.
-            Err(error)
-                if error.kind() == io::ErrorKind::AddrInUse
-                    || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
-            {
-                match connect(&coordination) {
-                    Ok(mut stream) => match io::copy(&mut stream, &mut io::sink()) {
-                        Ok(_) => {}
-                        Err(error) if disconnected(&error) => {}
-                        Err(error) => return Err(error),
-                    },
-                    // A name can be bound before its owner has started listening.
-                    Err(connect_error)
-                        if error.kind() == io::ErrorKind::AddrInUse
-                            && matches!(
-                                connect_error.kind(),
-                                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                            ) =>
-                    {
-                        thread::yield_now();
-                        continue;
-                    }
-                    Err(error) if unavailable(&error) || disconnected(&error) => {}
-                    Err(error) => return Err(error),
+            Err(error) if occupied(&error) => match join(error, connect(&coordination))? {
+                Join::Binding => thread::yield_now(),
+                Join::Connected(mut stream) => {
+                    drained(io::copy(&mut stream, &mut io::sink()))?;
+                    return connect(name);
                 }
-                return connect(name);
-            }
+                Join::Finished => return connect(name),
+            },
             Err(error) => return Err(error),
         }
     };
 
     // A previous owner may have completed startup before this caller acquired the name.
-    match connect(name) {
-        Ok(stream) => return Ok(stream),
-        Err(error) if unavailable(&error) => {}
-        Err(error) => return Err(error),
-    }
-
-    on_missing()
+    available(connect(name))?.map_or_else(on_missing, Ok)
 }
 
 /// Waits for a service connection without acquiring the startup reservation. Checks `process` for early exit between connection attempts.
 pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
     loop {
-        match connect(name) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if unavailable(&error) => {}
-            Err(error) => return Err(error),
+        if let Some(stream) = available(connect(name))? {
+            return Ok(stream);
         }
-        if let Some(status) = process.wait_for_exit(10)? {
-            match connect(name) {
-                Ok(stream) => return Ok(stream),
-                Err(error) if unavailable(&error) => {}
-                Err(error) => return Err(error),
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                format!("service process exited before connecting: {status}"),
-            ));
+        if let Some(status) = process.wait_for_exit(RETRY_MS)? {
+            return available(connect(name))?.ok_or_else(|| exited(status));
         }
     }
+}
+
+fn coordination_name(name: &str) -> String {
+    format!("daemn.{name}")
+}
+
+fn available<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if unavailable(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn occupied(error: &io::Error) -> bool {
+    // Windows reports an existing first pipe instance as AccessDenied.
+    error.kind() == io::ErrorKind::AddrInUse
+        || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+}
+
+enum Join<T> {
+    Binding,
+    Connected(T),
+    Finished,
+}
+
+fn join<T>(occupied: io::Error, result: io::Result<T>) -> io::Result<Join<T>> {
+    match result {
+        Ok(stream) => Ok(Join::Connected(stream)),
+        // A name can be bound before its owner has started listening.
+        Err(error)
+            if occupied.kind() == io::ErrorKind::AddrInUse
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+        {
+            Ok(Join::Binding)
+        }
+        Err(error) if unavailable(&error) || disconnected(&error) => Ok(Join::Finished),
+        Err(error) => Err(error),
+    }
+}
+
+fn drained(result: io::Result<u64>) -> io::Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if disconnected(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn exited(status: ExitStatus) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("service process exited before connecting: {status}"),
+    )
 }
 
 fn unavailable(error: &io::Error) -> bool {
