@@ -26,7 +26,7 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
             GetNamedPipeServerProcessId, NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE,
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-            WaitNamedPipeW,
+            PeekNamedPipe, WaitNamedPipeW,
         },
         Threading::CreateEventW,
     },
@@ -158,7 +158,6 @@ impl Listener {
                 (handle, result)
             };
             let result = result.or_else(|error| match error.raw_os_error() {
-                Some(code) if code == ERROR_PIPE_CONNECTED as i32 => Ok(()),
                 Some(code) if code == ERROR_IO_PENDING as i32 => {
                     finish(handle, &mut overlapped).map(|_| ())
                 }
@@ -168,17 +167,12 @@ impl Listener {
             if state.closed {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            match result {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                    state.pending = Some(create_pipe(&self.name, &self.security, false)?);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
+            let accepted = connected(handle, result)?;
             let next = create_pipe(&self.name, &self.security, false)?;
-            let accepted = state.pending.replace(next).unwrap();
-            return stream(accepted, true);
+            let pipe = state.pending.replace(next).unwrap();
+            if accepted {
+                return stream(pipe, true);
+            }
         }
     }
 
@@ -329,6 +323,35 @@ impl Write for &Stream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn connected(handle: HANDLE, result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => return Ok(true),
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => return Ok(true),
+        Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
+        Err(error) => return Err(error),
+    }
+    // A client can write and close before the server calls ConnectNamedPipe.
+    let mut available = 0;
+    if unsafe {
+        PeekNamedPipe(
+            handle,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &raw mut available,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(available != 0)
 }
 
 fn cancel(handle: HANDLE) -> io::Result<()> {
