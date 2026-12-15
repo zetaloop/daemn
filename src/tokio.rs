@@ -1,5 +1,7 @@
-//! Tokio I/O for named endpoints. Enable I/O and timers on the runtime:
-//! connecting to a busy endpoint can require a timed retry.
+//! Enable the `tokio` feature for asynchronous I/O. Connecting to a busy endpoint can require both I/O and timer support from the runtime.
+//!
+//! Synchronous and asynchronous callers share endpoint names and startup reservations.
+//! Existing streams and listeners can join the runtime with [`crate::Stream::into_async`] and [`crate::Listener::into_async`].
 
 use std::{
     io,
@@ -26,8 +28,10 @@ use crate::sys::asynchronous::Socket;
 #[cfg(unix)]
 use unix::Socket;
 
-/// `flush` waits for local writes to complete. `shutdown` then closes both directions,
-/// including any outstanding read. Use [`Stream::abort`] to interrupt a pending write.
+/// `flush` waits for local writes to complete. `shutdown` flushes and closes both directions, including any outstanding read.
+/// To read a reply, delimit the request in the protocol and use `flush` instead of `shutdown`.
+///
+/// If a shutdown is cancelled while flushing, new writes remain disabled. Resume shutdown or call [`Stream::abort`].
 #[derive(Debug)]
 pub struct Stream {
     inner: Arc<Connection>,
@@ -103,6 +107,7 @@ impl Stream {
         self.inner.pid.as_ref().copied().map_err(copy_error)
     }
 
+    /// Reports the same connection-time account as [`crate::Stream::peer_user`], with the same platform limitations.
     pub fn peer_user(&self) -> io::Result<User> {
         self.inner.user.as_ref().cloned().map_err(copy_error)
     }
