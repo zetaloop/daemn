@@ -11,10 +11,13 @@ use std::{
 
 use ::tokio::{io::ReadBuf, sync::oneshot};
 use windows_sys::Win32::{
-    Foundation::{ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_NOT_CONNECTED, HANDLE},
+    Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE,
+    },
     Storage::FileSystem::{ReadFile, WriteFile},
     System::{
         IO::OVERLAPPED,
+        Pipes::ConnectNamedPipe,
         Threading::{
             CancelThreadpoolIo, CloseThreadpoolIo, CreateThreadpoolIo, PTP_CALLBACK_INSTANCE,
             PTP_IO, StartThreadpoolIo,
@@ -22,7 +25,8 @@ use windows_sys::Win32::{
     },
 };
 
-use super::cancel;
+use super::{Security, cancel, connected, create_pipe, open, peer, wide};
+use crate::tokio::{RETRY, Stream};
 
 #[derive(Debug)]
 struct CompletionPort(PTP_IO);
@@ -213,7 +217,8 @@ impl Socket {
                     data.truncate(n);
                     self.buffered = io::Cursor::new(data);
                 }
-                Err(error) if matches!(error.raw_os_error(), Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) => {
+                Err(error) if matches!(error.raw_os_error(), Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) =>
+                {
                     return Poll::Ready(Ok(()));
                 }
                 Err(error) => return Poll::Ready(Err(error)),
@@ -261,4 +266,81 @@ impl Drop for Socket {
             let _ = cancel(self.pipe.handle.as_raw_handle());
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct Listener {
+    name: Vec<u16>,
+    security: Security,
+    pipe: Pipe,
+    connecting: Option<Pending>,
+}
+
+impl Listener {
+    pub(crate) fn new(listener: super::Listener) -> io::Result<Self> {
+        let handle = listener
+            .state
+            .into_inner()
+            .unwrap()
+            .pending
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(Self {
+            name: listener.name,
+            security: listener.security,
+            pipe: Pipe::new(handle)?,
+            connecting: None,
+        })
+    }
+
+    pub(crate) fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Stream>> {
+        loop {
+            let completion = if let Some(op) = &mut self.connecting {
+                let result = ready!(result(op, cx));
+                self.connecting = None;
+                result.map(|_| ())
+            } else {
+                match self.pipe.start(Vec::new(), 0, |h, _, _, op| unsafe {
+                    ConnectNamedPipe(h, op)
+                }) {
+                    Ok(op) => {
+                        self.connecting = Some(op);
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            let accepted = connected(self.pipe.handle.as_raw_handle(), completion)?;
+            let next = Pipe::new(create_pipe(&self.name, &self.security, false)?)?;
+            let pipe = std::mem::replace(&mut self.pipe, next);
+            if accepted {
+                return Poll::Ready(Ok(stream(pipe, true)));
+            }
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if self.connecting.is_some() {
+            let _ = cancel(self.pipe.handle.as_raw_handle());
+        }
+    }
+}
+
+pub(crate) async fn connect(name: &str) -> io::Result<Stream> {
+    let name = wide(&format!(r"\\.\pipe\{name}"));
+    loop {
+        match open(&name) {
+            Ok(handle) => return Ok(stream(Pipe::new(handle)?, false)),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                ::tokio::time::sleep(RETRY).await
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn stream(pipe: Pipe, server: bool) -> Stream {
+    let (pid, user) = peer(pipe.handle.as_raw_handle(), server);
+    Stream::new(Socket::from_pipe(pipe), pid, user)
 }

@@ -72,6 +72,11 @@ impl Listener {
 }
 
 fn stream(socket: UnixStream) -> crate::Stream {
+    let (pid, user) = peer(&socket);
+    crate::Stream::new(socket, pid, user)
+}
+
+fn peer(socket: &impl AsRawFd) -> (io::Result<u32>, io::Result<User>) {
     let mut peer = libc::ucred {
         pid: 0,
         uid: 0,
@@ -89,12 +94,57 @@ fn stream(socket: UnixStream) -> crate::Stream {
     } < 0
     {
         let error = io::Error::last_os_error();
-        return crate::Stream::new(socket, Err(crate::copy_error(&error)), Err(error));
+        return (Err(crate::copy_error(&error)), Err(error));
     }
     let pid = if peer.pid > 0 {
         Ok(peer.pid as u32)
     } else {
         Err(io::ErrorKind::Unsupported.into())
     };
-    crate::Stream::new(socket, pid, Ok(User(peer.uid)))
+    (pid, Ok(User(peer.uid)))
+}
+
+#[cfg(feature = "tokio")]
+pub(crate) mod asynchronous {
+    use std::task::{Context, Poll, ready};
+
+    use super::{SocketAddr, SocketAddrExt, io, peer};
+    use crate::tokio::{RETRY, Stream, unix::Socket};
+
+    #[derive(Debug)]
+    pub(crate) struct Listener(::tokio::net::UnixListener);
+
+    impl Listener {
+        pub(crate) fn new(listener: super::Listener) -> io::Result<Self> {
+            let socket = listener
+                .socket
+                .into_inner()
+                .unwrap()
+                .ok_or(io::ErrorKind::NotConnected)?;
+            socket.set_nonblocking(true)?;
+            ::tokio::net::UnixListener::from_std(socket).map(Self)
+        }
+
+        pub(crate) fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Stream>> {
+            let (socket, _) = ready!(self.0.poll_accept(cx))?;
+            Poll::Ready(Ok(stream(socket)))
+        }
+    }
+
+    fn stream(socket: ::tokio::net::UnixStream) -> Stream {
+        let (pid, user) = peer(&socket);
+        Stream::new(Socket(socket), pid, user)
+    }
+
+    pub(crate) async fn connect(name: &str) -> io::Result<Stream> {
+        let address = SocketAddr::from_abstract_name(name)?.into();
+        loop {
+            match ::tokio::net::UnixStream::connect_addr(&address).await {
+                Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                    ::tokio::time::sleep(RETRY).await;
+                }
+                result => return result.map(stream),
+            }
+        }
+    }
 }

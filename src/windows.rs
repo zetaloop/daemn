@@ -112,28 +112,33 @@ pub(crate) fn listen(name: &str) -> io::Result<Listener> {
 pub(crate) fn connect(name: &str) -> io::Result<crate::Stream> {
     let name = wide(&format!(r"\\.\pipe\{name}"));
     loop {
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                CLIENT_ACCESS,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                ptr::null_mut(),
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            return stream(unsafe { OwnedHandle::from_raw_handle(handle) }, false);
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
-            return Err(error);
+        match open(&name) {
+            Ok(handle) => return stream(handle, false),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
+            Err(error) => return Err(error),
         }
         if unsafe { WaitNamedPipeW(name.as_ptr(), NMPWAIT_WAIT_FOREVER) } == 0 {
             return Err(io::Error::last_os_error());
         }
     }
+}
+
+fn open(name: &[u16]) -> io::Result<OwnedHandle> {
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            CLIENT_ACCESS,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 impl Listener {
@@ -196,7 +201,19 @@ impl Listener {
 }
 
 fn stream(handle: OwnedHandle, server: bool) -> io::Result<crate::Stream> {
-    let raw = handle.as_raw_handle();
+    let (pid, user) = peer(handle.as_raw_handle(), server);
+    Ok(crate::Stream::new(
+        Stream {
+            handle: Mutex::new(Some(handle)),
+            reader: Mutex::new(create_event()?),
+            writer: Mutex::new(create_event()?),
+        },
+        pid,
+        user,
+    ))
+}
+
+fn peer(raw: HANDLE, server: bool) -> (io::Result<u32>, io::Result<crate::User>) {
     let mut pid = 0;
     let success = unsafe {
         if server {
@@ -215,15 +232,7 @@ fn stream(handle: OwnedHandle, server: bool) -> io::Result<crate::Stream> {
     } else {
         Err(io::ErrorKind::Unsupported.into())
     };
-    Ok(crate::Stream::new(
-        Stream {
-            handle: Mutex::new(Some(handle)),
-            reader: Mutex::new(create_event()?),
-            writer: Mutex::new(create_event()?),
-        },
-        pid,
-        user,
-    ))
+    (pid, user)
 }
 
 impl Stream {

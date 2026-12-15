@@ -1,4 +1,5 @@
-//! Tokio I/O for named endpoints.
+//! Tokio I/O for named endpoints. Enable I/O and timers on the runtime:
+//! connecting to a busy endpoint can require a timed retry.
 
 use std::{
     io,
@@ -10,6 +11,11 @@ use std::{
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{User, copy_error};
+
+mod endpoint;
+pub use endpoint::{Listener, connect, listen};
+
+pub(crate) const RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
 #[cfg(unix)]
 pub(crate) mod unix;
