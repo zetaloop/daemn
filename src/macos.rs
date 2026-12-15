@@ -38,6 +38,28 @@ pub(crate) type Stream = UnixStream;
 #[path = "tokio/macos.rs"]
 pub(crate) mod asynchronous;
 
+pub(crate) fn kqueue(event: libc::kevent) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe {
+        libc::kevent(
+            fd.as_raw_fd(),
+            &event,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
 #[link(name = "bsm")]
 unsafe extern "C" {
     fn audit_token_to_euid(token: audit_token_t) -> libc::uid_t;

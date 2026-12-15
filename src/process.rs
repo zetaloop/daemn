@@ -185,6 +185,16 @@ impl Process {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.inner.wait()
     }
+
+    /// Cancelling this wait leaves the process running and its exit status available.
+    #[cfg(feature = "tokio")]
+    pub async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.try_wait()? {
+            return Ok(status);
+        }
+        self.inner.wait_async().await
+    }
+
     pub fn kill(&mut self) -> io::Result<()> {
         self.inner.kill()
     }

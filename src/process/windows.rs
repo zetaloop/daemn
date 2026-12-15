@@ -289,6 +289,58 @@ impl Process {
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         Ok(self.poll(INFINITE)?.unwrap())
     }
+
+    #[cfg(feature = "tokio")]
+    pub(super) async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+        use ::tokio::sync::oneshot;
+        use std::cell::UnsafeCell;
+        use windows_sys::Win32::System::Threading::{
+            CloseThreadpoolWait, CreateThreadpoolWait, DisassociateCurrentThreadFromCallback,
+            PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+        };
+
+        struct Wait(PTP_WAIT);
+
+        impl Drop for Wait {
+            fn drop(&mut self) {
+                unsafe {
+                    SetThreadpoolWait(self.0, ptr::null_mut(), ptr::null());
+                    WaitForThreadpoolWaitCallbacks(self.0, 1);
+                    CloseThreadpoolWait(self.0);
+                }
+            }
+        }
+
+        unsafe extern "system" fn exited(
+            instance: PTP_CALLBACK_INSTANCE,
+            context: *mut c_void,
+            _: PTP_WAIT,
+            _: u32,
+        ) {
+            // The wait fires once. Release the context before waking the task that owns it.
+            let sender = unsafe {
+                (*context.cast::<Option<oneshot::Sender<()>>>())
+                    .take()
+                    .unwrap()
+            };
+            unsafe { DisassociateCurrentThreadFromCallback(instance) };
+            let _ = sender.send(());
+        }
+
+        let handle = self.handle.try_clone()?;
+        let (sender, receiver) = oneshot::channel::<()>();
+        let context = Box::new(UnsafeCell::new(Some(sender)));
+        let wait = unsafe { CreateThreadpoolWait(Some(exited), context.get().cast(), ptr::null()) };
+        if wait == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Unregister before dropping either the context or the process handle on cancellation.
+        let wait = Wait(wait);
+        unsafe { SetThreadpoolWait(wait.0, handle.as_raw_handle(), ptr::null()) };
+        receiver.await.map_err(io::Error::other)?;
+        self.wait()
+    }
+
     pub(super) fn kill(&mut self) -> io::Result<()> {
         if self.try_wait()?.is_some() {
             return Ok(());

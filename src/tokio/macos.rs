@@ -1,15 +1,15 @@
 use std::{
     future::poll_fn,
     io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     task::{Context, Poll, ready},
 };
 
-use ::tokio::io::{Interest, unix::AsyncFd};
+use ::tokio::io::unix::AsyncFd;
 use mach2::message::{MACH_RCV_TIMEOUT, MACH_SEND_TIMEOUT};
 
-use super::{Message, ReceiveRight, answer, look_up, name_c_string, request, response};
-use crate::tokio::{RETRY, Stream};
+use super::{Message, ReceiveRight, answer, kqueue, look_up, name_c_string, request, response};
+use crate::tokio::{RETRY, Stream, unix::readable};
 
 // Mach receive rights are kqueue sources, but only the queue itself is a file descriptor.
 #[derive(Debug)]
@@ -20,35 +20,18 @@ struct Inbox {
 
 impl Inbox {
     fn new(port: ReceiveRight) -> io::Result<Self> {
-        let fd = unsafe { libc::kqueue() };
-        if fd == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let event = libc::kevent {
+        let fd = kqueue(libc::kevent {
             ident: port.0 as _,
             filter: libc::EVFILT_MACHPORT,
             flags: libc::EV_ADD,
             fflags: 0,
             data: 0,
             udata: std::ptr::null_mut(),
-        };
-        if unsafe {
-            libc::kevent(
-                fd.as_raw_fd(),
-                &event,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // AsyncFd owns this kqueue for its entire registration.
-        let events = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
-        Ok(Self { events, port })
+        })?;
+        Ok(Self {
+            events: readable(fd)?,
+            port,
+        })
     }
 
     fn poll_receive(&self, cx: &mut Context<'_>) -> Poll<io::Result<Message>> {

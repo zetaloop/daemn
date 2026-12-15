@@ -1,7 +1,7 @@
 use std::{
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
     process::{Child, ExitStatus},
@@ -63,6 +63,23 @@ impl Process {
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.as_mut().unwrap().wait()
     }
+
+    #[cfg(feature = "tokio")]
+    pub(super) async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+        let event = self
+            .event
+            .as_ref()
+            .expect("running process has no exit event");
+        let fd = crate::tokio::unix::readable(event.try_clone()?)?;
+        loop {
+            let mut ready = fd.readable().await?;
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            ready.clear_ready();
+        }
+    }
+
     pub(super) fn kill(&mut self) -> io::Result<()> {
         self.child.as_mut().unwrap().kill()
     }
@@ -162,6 +179,8 @@ fn reap(mut wake: UnixStream) {
 
 #[cfg(target_os = "linux")]
 fn watch(pid: u32) -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -171,31 +190,12 @@ fn watch(pid: u32) -> io::Result<OwnedFd> {
 
 #[cfg(target_os = "macos")]
 fn watch(pid: u32) -> io::Result<OwnedFd> {
-    let fd = unsafe { libc::kqueue() };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let event = libc::kevent {
+    crate::sys::kqueue(libc::kevent {
         ident: pid as _,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
         fflags: libc::NOTE_EXIT,
         data: 0,
         udata: std::ptr::null_mut(),
-    };
-    if unsafe {
-        libc::kevent(
-            fd.as_raw_fd(),
-            &event,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
+    })
 }
