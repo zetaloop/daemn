@@ -1,6 +1,15 @@
+[workspace]
+members = ["node"]
+
+[workspace.package]
+version = "0.3.0"
+
+[workspace.dependencies]
+tokio = { version = "1.54.1", features = ["net", "time", "sync", "io-util", "rt", "macros"] }
+
 [package]
 name = "daemn"
-version = "0.3.0"
+version.workspace = true
 edition = "2024"
 description = "Native local IPC and daemon processes"
 repository = "https://github.com/zetaloop/daemn"
@@ -16,7 +25,7 @@ warnings = "deny"
 tokio = ["dep:tokio"]
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["net", "time", "sync", "io-util", "rt", "macros"], optional = true }
+tokio = { workspace = true, optional = true }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.189"

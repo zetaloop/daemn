@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "daemn").version')
           test "$RELEASE_TAG" = "v$version"
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = false
           code=$(curl -sS -o /dev/null -w '%{http_code}' -A "daemn/$version (https://github.com/$GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/daemn/$version")

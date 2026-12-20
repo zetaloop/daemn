@@ -32,7 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "daemn").version')
           test "$GITHUB_REF_NAME" = "v$version"
           flags=()
           if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
