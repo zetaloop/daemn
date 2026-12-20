@@ -2,6 +2,9 @@ use std::{io, process::ExitStatus};
 
 use daemn::Stdio;
 
+mod connection;
+pub use connection::Connection;
+
 // Both runtimes use file descriptors, including CRT descriptors on Windows.
 #[cfg(unix)]
 pub fn duplicate(fd: i32) -> io::Result<Stdio> {

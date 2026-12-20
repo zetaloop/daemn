@@ -1,10 +1,7 @@
 use daemn::tokio as ipc;
 use napi::{Result, bindgen_prelude::Buffer};
 use napi_derive::napi;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex, Notify},
-};
+use tokio::sync::Notify;
 
 pub mod process;
 
@@ -40,27 +37,11 @@ async fn cancellable<T>(
 }
 
 #[napi]
-pub struct Connection {
-    reader: Mutex<ipc::ReadHalf>,
-    writer: Mutex<ipc::WriteHalf>,
-    abort: ipc::AbortHandle,
-    pid: std::io::Result<u32>,
-    user: std::io::Result<daemn::User>,
-}
+pub struct Connection(daemn_bindings::Connection);
 
 impl From<ipc::Stream> for Connection {
     fn from(stream: ipc::Stream) -> Self {
-        let pid = stream.peer_pid();
-        let user = stream.peer_user();
-        let abort = stream.abort_handle();
-        let (reader, writer) = stream.split();
-        Self {
-            reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
-            abort,
-            pid,
-            user,
-        }
+        Self(stream.into())
     }
 }
 
@@ -68,7 +49,8 @@ impl From<ipc::Stream> for Connection {
 impl Connection {
     #[napi]
     pub fn peer_pid(&self) -> Result<u32> {
-        self.pid
+        self.0
+            .pid
             .as_ref()
             .copied()
             .map_err(|e| napi::Error::from_reason(e.to_string()))
@@ -76,7 +58,8 @@ impl Connection {
 
     #[napi]
     pub fn peer_user(&self) -> Result<String> {
-        self.user
+        self.0
+            .user
             .as_ref()
             .map(ToString::to_string)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
@@ -84,26 +67,22 @@ impl Connection {
 
     #[napi]
     pub async fn read(&self, size: u32) -> Result<Buffer> {
-        let mut data = Vec::with_capacity(size as usize);
-        self.reader.lock().await.read_buf(&mut data).await?;
-        Ok(data.into())
+        Ok(self.0.read(size as usize).await?.into())
     }
 
     #[napi]
     pub async fn write(&self, data: Buffer) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer.write_all(&data).await?;
-        Ok(writer.flush().await?)
+        Ok(self.0.write(&data).await?)
     }
 
     #[napi]
     pub async fn shutdown(&self) -> Result<()> {
-        Ok(self.writer.lock().await.shutdown().await?)
+        Ok(self.0.shutdown().await?)
     }
 
     #[napi]
     pub fn abort(&self) -> Result<()> {
-        Ok(self.abort.abort()?)
+        Ok(self.0.abort()?)
     }
 }
 
