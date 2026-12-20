@@ -1,5 +1,5 @@
 [workspace]
-members = ["bindings", "node"]
+members = ["bindings", "node", "python"]
 
 [workspace.package]
 version = "0.3.0"

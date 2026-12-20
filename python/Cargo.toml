@@ -1,0 +1,14 @@
+[package]
+name = "daemn-python"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+daemn = { path = ".." }
+daemn-bindings = { path = "../bindings" }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
