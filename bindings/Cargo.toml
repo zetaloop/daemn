@@ -1,0 +1,12 @@
+[package]
+name = "daemn-bindings"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+daemn = { path = ".." }
+libc.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

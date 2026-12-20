@@ -6,6 +6,8 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 
+pub mod process;
+
 #[napi]
 #[derive(Default)]
 pub struct Cancellation(Notify);

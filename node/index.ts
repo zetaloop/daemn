@@ -112,3 +112,75 @@ export class Listener {
 export function listen(name: string): Listener {
   return new Listener(name);
 }
+
+export type Process = native.Process;
+export type Stdio = "inherit" | "ignore" | number;
+
+export interface DaemonOptions {
+  cwd?: string;
+  /** Replaces the inherited environment. */
+  env?: Record<string, string>;
+  stdin?: Stdio;
+  stdout?: Stdio;
+  stderr?: Stdio;
+}
+
+/** Standard input, output and error default to `"ignore"`. */
+export class Daemon {
+  constructor(
+    readonly program: string,
+    readonly args: readonly string[] = [],
+    readonly options: DaemonOptions = {},
+  ) {}
+
+  spawn(): Promise<Process> {
+    return native.spawn(command(this));
+  }
+}
+
+function command(input: Daemon | readonly string[]): native.Command {
+  if (input instanceof Daemon) {
+    return { ...input.options, program: input.program, args: [...input.args] };
+  }
+  if (!input.length) throw new TypeError("Expected a program name");
+  const [program, ...args] = input;
+  return { program, args };
+}
+
+/** Concurrent callers share one startup attempt. A daemon that has already started keeps running if the signal aborts. */
+export async function activate(
+  name: string,
+  daemon: Daemon | readonly string[],
+  options: Options = {},
+): Promise<Stream> {
+  return new Stream(
+    await cancellable(options, (cancel) => native.activate(name, command(daemon), cancel)),
+  );
+}
+
+/** Only the client starting the service runs `onMissing`. Other clients open their own connections. */
+export async function activateWith(
+  name: string,
+  onMissing: (options: Options) => Stream | Promise<Stream>,
+  options: Options = {},
+): Promise<Stream> {
+  const result = await cancellable(options, (cancel) => native.coordinate(name, cancel));
+  if (result instanceof native.Connection) return new Stream(result);
+  try {
+    options.signal?.throwIfAborted();
+    return await onMissing(options);
+  } finally {
+    result.release();
+  }
+}
+
+/** Waits for a service started by the caller, checking for early process exit between attempts. */
+export async function waitForService(
+  name: string,
+  process: Process,
+  options: Options = {},
+): Promise<Stream> {
+  return new Stream(
+    await cancellable(options, (cancel) => native.waitForService(name, process, cancel)),
+  );
+}

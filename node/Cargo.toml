@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 daemn = { path = "..", features = ["tokio"] }
+daemn-bindings = { path = "../bindings" }
 napi = { version = "3.17.0", features = ["tokio_rt", "napi10"] }
 napi-derive = "3.8.0"
 tokio.workspace = true
