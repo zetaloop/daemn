@@ -1,13 +1,14 @@
 use daemn::tokio as ipc;
 use napi::{Result, bindgen_prelude::Buffer};
 use napi_derive::napi;
+use std::sync::Arc;
 use tokio::sync::Notify;
 
 pub mod process;
 
 #[napi]
-#[derive(Default)]
-pub struct Cancellation(Notify);
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<Notify>);
 
 #[napi]
 impl Cancellation {

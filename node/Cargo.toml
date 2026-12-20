@@ -16,3 +16,6 @@ tokio.workspace = true
 
 [build-dependencies]
 napi-build = "2.7.0"
+
+[target."cfg(windows)".dependencies]
+libloading = "0.9.1"

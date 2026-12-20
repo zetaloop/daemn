@@ -24,11 +24,17 @@ fn stdio(obj: &Bound<'_, PyAny>) -> PyResult<Stdio> {
     if obj.is_none() {
         return Ok(Stdio::null());
     }
-    let fd = if obj.is_instance_of::<PyInt>() {
+    let fd: i32 = if obj.is_instance_of::<PyInt>() {
         obj.extract()?
     } else {
         obj.call_method0("fileno")?.extract()?
     };
+    #[cfg(windows)]
+    let fd = obj
+        .py()
+        .import("msvcrt")?
+        .call_method1("get_osfhandle", (fd,))?
+        .extract()?;
     Ok(duplicate(fd)?)
 }
 

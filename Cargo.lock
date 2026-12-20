@@ -65,6 +65,7 @@ version = "0.3.0"
 dependencies = [
  "daemn",
  "daemn-bindings",
+ "libloading",
  "napi",
  "napi-build",
  "napi-derive",

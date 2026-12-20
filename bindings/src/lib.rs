@@ -5,7 +5,6 @@ use daemn::Stdio;
 mod connection;
 pub use connection::Connection;
 
-// Both runtimes use file descriptors, including CRT descriptors on Windows.
 #[cfg(unix)]
 pub fn duplicate(fd: i32) -> io::Result<Stdio> {
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -18,14 +17,13 @@ pub fn duplicate(fd: i32) -> io::Result<Stdio> {
 }
 
 #[cfg(windows)]
-pub fn duplicate(fd: i32) -> io::Result<Stdio> {
+pub fn duplicate(source: isize) -> io::Result<Stdio> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle},
         System::Threading::GetCurrentProcess,
     };
 
-    let source = unsafe { libc::get_osfhandle(fd) };
     if source == -1 || source == -2 {
         return Err(io::ErrorKind::InvalidInput.into());
     }

@@ -1,8 +1,13 @@
 use std::{collections::HashMap, io};
 
 use daemn::{Activation, Daemon, Stdio, tokio as ipc};
-use daemn_bindings::{duplicate, exit_code};
-use napi::{Result, bindgen_prelude::Either};
+#[cfg(unix)]
+use daemn_bindings::duplicate;
+use daemn_bindings::exit_code;
+use napi::{
+    Env, Result,
+    bindgen_prelude::{Either, PromiseRaw},
+};
 use napi_derive::napi;
 
 use crate::{Cancellation, Connection, cancellable};
@@ -16,6 +21,19 @@ pub struct Command {
     pub stdin: Option<Either<String, i32>>,
     pub stdout: Option<Either<String, i32>>,
     pub stderr: Option<Either<String, i32>>,
+}
+
+#[cfg(windows)]
+fn duplicate(fd: i32) -> io::Result<Stdio> {
+    // Node's statically linked CRT has its own descriptor table.
+    let node = libloading::os::windows::Library::this().map_err(io::Error::other)?;
+    let handle = unsafe {
+        let get = node
+            .get::<unsafe extern "C" fn(i32) -> *mut std::ffi::c_void>(c"uv_get_osfhandle")
+            .map_err(io::Error::other)?;
+        get(fd)
+    };
+    daemn_bindings::duplicate(handle as isize)
 }
 
 fn stdio(value: Option<Either<String, i32>>) -> io::Result<Stdio> {
@@ -71,24 +89,31 @@ impl Process {
 }
 
 #[napi]
-pub async fn spawn(command: Command) -> Result<Process> {
+pub fn spawn(env: &Env, command: Command) -> Result<PromiseRaw<'_, Process>> {
     let daemon = command.daemon()?;
-    Ok(Process(
-        tokio::task::spawn_blocking(move || daemon.spawn())
-            .await
-            .map_err(io::Error::other)??,
-    ))
+    env.spawn_future(async move {
+        Ok(Process(
+            tokio::task::spawn_blocking(move || daemon.spawn())
+                .await
+                .map_err(io::Error::other)??,
+        ))
+    })
 }
 
 #[napi]
-pub async fn activate(
+pub fn activate<'env>(
+    env: &'env Env,
     name: String,
     command: Command,
     cancel: Option<&Cancellation>,
-) -> Result<Connection> {
-    cancellable(cancel, ipc::activate(&name, command.daemon()?))
-        .await
-        .map(Into::into)
+) -> Result<PromiseRaw<'env, Connection>> {
+    let daemon = command.daemon()?;
+    let cancel = cancel.cloned();
+    env.spawn_future(async move {
+        cancellable(cancel.as_ref(), ipc::activate(&name, daemon))
+            .await
+            .map(Into::into)
+    })
 }
 
 #[napi]

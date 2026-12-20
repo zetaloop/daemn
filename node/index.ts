@@ -133,7 +133,8 @@ export class Daemon {
     readonly options: DaemonOptions = {},
   ) {}
 
-  spawn(): Promise<Process> {
+  /** Copies redirected file descriptors before returning the promise. */
+  async spawn(): Promise<Process> {
     return native.spawn(command(this));
   }
 }
