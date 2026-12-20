@@ -12,8 +12,9 @@ use crate::{
     tokio::{RETRY, Stream, connect},
 };
 
-/// Shares the `daemn.<name>` startup reservation with [`crate::activate`].
-/// Once process creation begins, the daemon can outlive the calling task.
+/// Connects to `name`, starting `daemon` if needed. Callers of [`crate::activate`] share the same startup attempt.
+///
+/// Cancelling the task can leave the daemon running if launch has already begun.
 pub async fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
     activate_with(name, || async move {
         // Dropping the set cancels a launch still queued on the blocking pool.
@@ -29,8 +30,9 @@ pub async fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
     .await
 }
 
-/// Only the caller holding `daemn.<name>` invokes `on_missing`. Cancelling its
-/// future releases the reservation. Other callers then try the service once.
+/// Only the caller holding `daemn.<name>` runs `on_missing`.
+///
+/// When the callback finishes or is cancelled, waiting clients each try to connect once.
 pub async fn activate_with<F>(name: &str, on_missing: impl FnOnce() -> F) -> io::Result<Stream>
 where
     F: Future<Output = io::Result<Stream>>,
@@ -67,7 +69,9 @@ pub async fn coordinate(name: &str) -> io::Result<Activation<Stream>> {
     })
 }
 
-/// Checks for early process exit between connection attempts without acquiring the startup reservation.
+/// Waits for a connection after a custom launch without reserving `daemn.<name>`.
+///
+/// Checks `process` between connection attempts and tries once more after it exits.
 pub async fn wait_for_service(name: &str, process: &Process) -> io::Result<Stream> {
     let mut exit = pin!(process.wait_async());
     loop {

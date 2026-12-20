@@ -16,20 +16,18 @@ pub enum Activation<S = Stream> {
     Start(Listener),
 }
 
-/// Connects to `name`, coordinating a single cold start with `daemon` if unavailable.
+/// Connects to `name`, starting `daemon` if needed.
 ///
-/// Cold starts use `daemn.<name>` in the same namespace to coordinate callers.
-/// Startup completes as soon as [`connect`] succeeds, so a service should finish
-/// initializing before calling [`listen`].
+/// Concurrent callers coordinate through `daemn.<name>` in the same namespace. Only the caller that reserves this name uses its `daemon` configuration.
+///
+/// `activate` returns as soon as [`connect`] succeeds. If the service calls [`listen`] early, it may still be initializing.
 pub fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
     activate_with(name, || wait_for_service(name, &daemon.spawn()?))
 }
 
-/// Connects to `name`, or runs `on_missing` while holding the `daemn.<name>` startup reservation.
+/// Connects to `name` or runs `on_missing` to start the service and obtain a connection.
 ///
-/// Concurrent callers wait for the reservation to release and then attempt one
-/// connection to `name`. If the initiating caller exits early, the reservation
-/// is released.
+/// Only the initiating caller receives the callback's result. When the callback returns, even on error, clients waiting on `daemn.<name>` each make one connection attempt.
 pub fn activate_with(
     name: &str,
     on_missing: impl FnOnce() -> io::Result<Stream>,
@@ -70,7 +68,9 @@ pub fn coordinate(name: &str) -> io::Result<Activation> {
     })
 }
 
-/// Waits for a service connection without acquiring the startup reservation. Checks `process` for early exit between connection attempts.
+/// Waits for a connection after a custom launch without reserving `daemn.<name>`.
+///
+/// Checks `process` between connection attempts and tries once more after it exits.
 pub fn wait_for_service(name: &str, process: &Process) -> io::Result<Stream> {
     loop {
         if let Some(stream) = available(connect(name))? {

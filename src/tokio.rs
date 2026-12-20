@@ -1,7 +1,8 @@
-//! Enable the `tokio` feature for asynchronous I/O. Connecting to a busy endpoint can require both I/O and timer support from the runtime.
+//! Asynchronous IPC and service activation with the `tokio` feature.
 //!
-//! Synchronous and asynchronous callers share endpoint names and startup reservations.
-//! Existing streams and listeners can join the runtime with [`crate::Stream::into_async`] and [`crate::Listener::into_async`].
+//! Synchronous and asynchronous clients share one startup attempt. [`Stream::into_async`](crate::Stream::into_async) and [`Listener::into_async`](crate::Listener::into_async) convert existing connections and listeners.
+//!
+//! Startup and connections to busy services use Tokio's timer and I/O drivers.
 
 use std::{
     io,
@@ -28,10 +29,9 @@ use crate::sys::asynchronous::Socket;
 #[cfg(unix)]
 use unix::Socket;
 
-/// `flush` waits for local writes to complete. `shutdown` flushes and closes both directions, including any outstanding read.
-/// To read a reply, delimit the request in the protocol and use `flush` instead of `shutdown`.
+/// `flush` waits for local writes to complete. `shutdown` also closes both directions of the connection.
 ///
-/// If a shutdown is cancelled while flushing, new writes remain disabled. Resume shutdown or call [`Stream::abort`].
+/// Cancelling `shutdown` during a flush leaves writes disabled. You can resume `shutdown` or call [`Self::abort`].
 #[derive(Debug)]
 pub struct Stream {
     inner: Arc<Connection>,
@@ -60,10 +60,12 @@ struct Io {
 
 #[derive(Debug)]
 pub struct ReadHalf(Stream);
+
+/// Calling `shutdown` on the writer also closes the read half.
 #[derive(Debug)]
 pub struct WriteHalf(Stream);
 
-/// Permission to interrupt a connection without keeping it open.
+/// Lets another task interrupt I/O without keeping the connection open.
 #[derive(Clone, Debug)]
 pub struct AbortHandle(Weak<Connection>);
 
@@ -77,7 +79,7 @@ impl AbortHandle {
 }
 
 impl crate::Stream {
-    /// Transfers the connection and its peer identity to the asynchronous stream.
+    /// Reuses the connection and the peer identity recorded when it opened.
     pub fn into_async(self) -> io::Result<Stream> {
         let crate::Connection { socket, pid, user } =
             Arc::into_inner(self.inner).expect("whole stream has both halves");
@@ -107,12 +109,12 @@ impl Stream {
         self.inner.pid.as_ref().copied().map_err(copy_error)
     }
 
-    /// Reports the same connection-time account as [`crate::Stream::peer_user`], with the same platform limitations.
+    /// On Windows, only the server can query the [peer's account](crate::Stream::peer_user).
     pub fn peer_user(&self) -> io::Result<User> {
         self.inner.user.as_ref().cloned().map_err(copy_error)
     }
 
-    /// Dropping one half leaves the other usable and sends no EOF.
+    /// Dropping either half leaves the connection open. Dropping the writer sends no EOF.
     pub fn split(self) -> (ReadHalf, WriteHalf) {
         (
             ReadHalf(Self {
@@ -126,7 +128,7 @@ impl Stream {
         AbortHandle(Arc::downgrade(&self.inner))
     }
 
-    /// Interrupts local reads, writes and pending shutdown with [`io::ErrorKind::ConnectionAborted`].
+    /// Pending reads, writes and `shutdown` calls fail with [`io::ErrorKind::ConnectionAborted`].
     pub fn abort(&self) -> io::Result<()> {
         let mut io = self.inner.io.lock().unwrap();
         let State::Connected { socket, .. } = &mut io.state else {

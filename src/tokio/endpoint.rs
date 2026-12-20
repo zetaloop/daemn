@@ -22,7 +22,7 @@ pub async fn connect(name: &str) -> io::Result<Stream> {
 }
 
 impl crate::Listener {
-    /// Registers the existing endpoint with Tokio, including connections already waiting on it.
+    /// Keeps the same endpoint and any connections already queued.
     pub fn into_async(self) -> io::Result<Listener> {
         Ok(Listener {
             inner: Mutex::new(Some(sys::Listener::new(self.inner)?)),
@@ -33,8 +33,8 @@ impl crate::Listener {
 }
 
 impl Listener {
-    /// Cancelling the wait leaves the next connection available to another call.
-    /// Shutting down the listener wakes pending calls with [`io::ErrorKind::NotConnected`].
+    /// Cancelling `accept` leaves the next connection available to another call.
+    /// [`Self::shutdown`] wakes pending calls with [`io::ErrorKind::NotConnected`].
     pub async fn accept(&self) -> io::Result<Stream> {
         let closed = self.closed.notified();
         if self.inner.lock().unwrap().is_none() {

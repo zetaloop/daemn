@@ -1,18 +1,16 @@
-//! Local named IPC and detached background processes.
+//! Connect to local services by name and start them on demand.
 //!
-//! Endpoints are addressed by name in each platform's native namespace without
-//! socket files or reserved ports:
+//! Use [`connect`] for a running service or [`activate`] to start one if needed. Concurrent callers share one startup attempt and get separate connections.
+//!
+//! Each platform resolves names without socket files or fixed ports:
 //!
 //! | Platform | Namespace | Transport |
 //! |---|---|---|
-//! | macOS | Mach bootstrap domain | Unix socket pair transferred over `fileport` |
-//! | Linux | Network namespace | Abstract Unix stream |
-//! | Windows | Local named-pipe namespace | Overlapped byte-mode pipe |
+//! | macOS | Mach bootstrap domain | Unix socket pair |
+//! | Linux | Network namespace | Abstract Unix socket |
+//! | Windows | Local machine | Named pipe in byte mode |
 //!
-//! Local processes in the same native namespace can connect to each other's
-//! endpoints. On macOS, user and GUI domains share Mach names within an account
-//! while separate accounts have separate domains; system daemons are visible
-//! across user domains.
+//! On Linux and Windows, different accounts can share a namespace. On macOS, each account has its own Mach names, shared between its user and GUI domains. System services are visible across accounts.
 
 use std::{
     io::{self, IoSlice, IoSliceMut, Read, Write},
@@ -65,11 +63,9 @@ pub struct ReadHalf(Stream);
 #[derive(Debug)]
 pub struct WriteHalf(Stream);
 
-/// Binds `name` verbatim in the platform's native namespace.
+/// Listens under the exact name supplied by the caller.
 ///
-/// Dropping the returned [`Listener`] leaves accepted streams usable. On
-/// Windows, existing pipe instances keep `name` occupied until their handles
-/// close.
+/// On Windows, existing connections keep the name in use even after the listener closes.
 pub fn listen(name: &str) -> io::Result<Listener> {
     validate_name(name)?;
     Ok(Listener {
@@ -107,7 +103,7 @@ impl Listener {
         })
     }
 
-    /// Stops listening and wakes blocked accepts. Accepted streams remain usable.
+    /// Wakes callers blocked in [`Self::accept`] and ends [`Self::incoming`]. Existing connections stay open.
     pub fn shutdown(&self) -> io::Result<()> {
         self.inner.shutdown()
     }
@@ -120,25 +116,21 @@ impl Stream {
         }
     }
 
-    /// Returns the peer's process ID at the time the connection was established.
+    /// Returns the peer's process ID at connection time.
+    ///
+    /// On Linux this returns [`io::ErrorKind::Unsupported`] if the peer has no PID in the caller's PID namespace.
     pub fn peer_pid(&self) -> io::Result<u32> {
         self.inner.pid.as_ref().copied().map_err(copy_error)
     }
 
-    /// Returns the peer's OS account at the time the connection was established.
+    /// Returns the peer's OS account at connection time.
     ///
-    /// On Windows, this is available only on accepted server streams when the
-    /// client supplies a static security context (as [`connect`] does), and
-    /// returns [`io::ErrorKind::Unsupported`] on client streams.
+    /// On Windows, the server can identify clients that provide a static security context, as [`connect`] does. On the client, this returns [`io::ErrorKind::Unsupported`].
     pub fn peer_user(&self) -> io::Result<User> {
         self.inner.user.as_ref().cloned().map_err(copy_error)
     }
 
-    /// Splits the stream into owned read and write halves sharing the connection.
-    ///
-    /// Dropping one half does not close that direction or send EOF; the
-    /// connection stays open until all halves are dropped or [`Stream::shutdown`]
-    /// is called.
+    /// Dropping one half leaves the other usable. Dropping the writer alone does not signal EOF to the peer.
     pub fn split(self) -> (ReadHalf, WriteHalf) {
         let reader = Self {
             inner: Arc::clone(&self.inner),

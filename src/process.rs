@@ -31,10 +31,7 @@ impl Stdio {
         Self(Input::Null)
     }
 
-    /// Inherits the corresponding standard stream from the caller.
-    ///
-    /// On Windows, only redirectable handles such as files and pipes can be
-    /// inherited across detached creation; raw console handles return an error.
+    /// On Windows, a daemon can inherit a file or pipe. A console handle causes [`Daemon::spawn`] to fail.
     pub fn inherit() -> Self {
         Self(Input::Inherit)
     }
@@ -61,12 +58,9 @@ impl From<OwnedResource> for Stdio {
     }
 }
 
-/// Builder for a detached background process.
+/// Launch settings for a background process.
 ///
-/// Inherits the caller's environment and working directory by default, while
-/// connecting standard input, output, and error to the null device. The spawned
-/// process is detached from the caller's terminal session and any inherited
-/// Windows Jobs; [`Daemon::spawn`] returns an error if detachment is blocked.
+/// Standard input, output and error default to the null device. The process inherits the caller's environment and working directory.
 #[derive(Debug)]
 pub struct Daemon {
     command: Command,
@@ -131,6 +125,8 @@ impl Daemon {
         self.stdio[2] = output.into();
         self
     }
+
+    /// Starts the process in a new Unix session or outside the caller's Windows job objects. Returns an error if the process cannot detach.
     pub fn spawn(self) -> io::Result<Process> {
         #[cfg(unix)]
         {
