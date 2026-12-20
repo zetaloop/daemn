@@ -1,6 +1,12 @@
 {
   "name": "daemn",
-  "description": "Local named IPC and detached background processes",
+  "description": "Connect to local services by name and start them on demand",
+  "keywords": [
+    "ipc",
+    "daemon",
+    "named-pipe",
+    "unix-socket"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/zetaloop/daemn.git",

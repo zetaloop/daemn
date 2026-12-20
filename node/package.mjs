@@ -7,12 +7,13 @@ const { packages } = JSON.parse(
     encoding: "utf8",
   }),
 );
-const { name, description, repository, license, type, napi } = manifest;
+const { name, description, keywords, repository, license, type, napi } = manifest;
 const { version } = packages.find((pkg) => pkg.name === name);
 const pkg = {
   name,
   version,
   description,
+  keywords,
   repository,
   license,
   type,

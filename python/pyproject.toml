@@ -5,13 +5,25 @@ build-backend = "maturin"
 [project]
 name = "daemn"
 dynamic = ["version"]
-description = "Local named IPC and detached background processes"
+description = "Connect to local services by name and start them on demand"
+keywords = ["ipc", "daemon", "asyncio"]
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+classifiers = [
+    "Framework :: AsyncIO",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
 
 [project.urls]
 Repository = "https://github.com/zetaloop/daemn"
+Documentation = "https://github.com/zetaloop/daemn/tree/main/python"
 
 [tool.maturin]
 module-name = "daemn._native"

@@ -13,9 +13,11 @@ tokio = { version = "1.54.1", features = ["net", "time", "sync", "io-util", "rt"
 name = "daemn"
 version.workspace = true
 edition = "2024"
-description = "Native local IPC and daemon processes"
+description = "Connect to local services by name and start them on demand"
 repository = "https://github.com/zetaloop/daemn"
 license = "MIT"
+keywords = ["ipc", "daemon", "named-pipe", "unix-socket", "tokio"]
+categories = ["os", "asynchronous"]
 
 [package.metadata.docs.rs]
 all-features = true
