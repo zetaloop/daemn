@@ -9,31 +9,72 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  build:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: pnpm/setup@v3
+        with:
+          version: latest
+          runtime: node@26
       - run: rustup update stable
-      - run: cargo +stable clippy --locked --all-targets --all-features
+      - run: cargo +stable clippy --workspace --locked --all-targets --all-features
       - run: cargo +stable package --locked
+      - run: pnpm -C node install --frozen-lockfile
+      - run: pnpm -C node build
+      - uses: PyO3/maturin-action@v1
+        with:
+          manylinux: "2_28"
+          args: --release --locked --manifest-path python/Cargo.toml --out packages
+      - name: Load native bindings
+        shell: bash
+        run: |
+          node --input-type=module -e "import './node/dist/index.js'"
+          python -m pip install packages/*.whl
+          python -c "import daemn.asyncio"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bindings-${{ matrix.os }}
+          path: |
+            node/dist/${{ matrix.os == 'ubuntu-24.04' && '*' || '*.node' }}
+            packages/*.whl
+          if-no-files-found: error
+          compression-level: 0
 
-  draft:
-    if: github.event_name == 'push'
-    needs: check
+  package:
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bindings-*
+          merge-multiple: true
+      - uses: pnpm/setup@v3
+        with:
+          version: latest
+      - run: pnpm -C node/dist pack --pack-destination "$GITHUB_WORKSPACE/packages"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: packages/*
+          compression-level: 0
       - name: Create release draft
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "daemn").version')
+          version=$(jq -r .version node/dist/package.json)
           test "$GITHUB_REF_NAME" = "v$version"
           flags=()
           if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes "${flags[@]}"
+          gh release create "$GITHUB_REF_NAME" packages/* --verify-tag --draft --generate-notes "${flags[@]}"
