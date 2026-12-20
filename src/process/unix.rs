@@ -11,40 +11,40 @@ use std::{
 
 #[derive(Debug)]
 pub(super) struct Process {
-    child: Option<Child>,
+    child: Option<Mutex<Child>>,
     event: Option<OwnedFd>,
 }
 
 impl Process {
     pub(super) fn new(mut child: Child) -> io::Result<Self> {
         let event = match watch(child.id()) {
-            Ok(event) => event,
+            Ok(event) => Some(event),
             Err(error) => {
                 // A process that has already exited needs reaping, not an event registration.
-                if child.try_wait()?.is_some() {
-                    return Ok(Self {
-                        child: Some(child),
-                        event: None,
-                    });
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                    child.wait()?;
+                    return Err(error);
                 }
-                child.kill()?;
-                child.wait()?;
-                return Err(error);
+                None
             }
         };
         Ok(Self {
-            child: Some(child),
-            event: Some(event),
+            child: Some(Mutex::new(child)),
+            event,
         })
     }
 
+    fn child(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.as_ref().unwrap().lock().unwrap()
+    }
     pub(super) fn id(&self) -> u32 {
-        self.child.as_ref().unwrap().id()
+        self.child().id()
     }
-    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.as_mut().unwrap().try_wait()
+    pub(super) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.child().try_wait()
     }
-    pub(super) fn poll(&mut self, timeout_ms: i32) -> io::Result<Option<ExitStatus>> {
+    pub(super) fn poll(&self, timeout_ms: i32) -> io::Result<Option<ExitStatus>> {
         if let Some(event) = &self.event {
             let mut fd = libc::pollfd {
                 fd: event.as_raw_fd(),
@@ -60,12 +60,17 @@ impl Process {
         }
         self.try_wait()
     }
-    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.as_mut().unwrap().wait()
+    pub(super) fn wait(&self) -> io::Result<ExitStatus> {
+        // Only lock the child to collect its status, so kill can run during the wait.
+        loop {
+            if let Some(status) = self.poll(-1)? {
+                return Ok(status);
+            }
+        }
     }
 
     #[cfg(feature = "tokio")]
-    pub(super) async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+    pub(super) async fn wait_async(&self) -> io::Result<ExitStatus> {
         let event = self
             .event
             .as_ref()
@@ -80,16 +85,14 @@ impl Process {
         }
     }
 
-    pub(super) fn kill(&mut self) -> io::Result<()> {
-        self.child.as_mut().unwrap().kill()
+    pub(super) fn kill(&self) -> io::Result<()> {
+        self.child().kill()
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
+        let mut child = self.child.take().unwrap().into_inner().unwrap();
         match child.try_wait() {
             Ok(Some(_)) => return,
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,

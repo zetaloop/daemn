@@ -19,12 +19,12 @@ pub async fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
         // Dropping the set cancels a launch still queued on the blocking pool.
         let mut launch = JoinSet::new();
         launch.spawn_blocking(move || daemon.spawn());
-        let mut process = launch
+        let process = launch
             .join_next()
             .await
             .unwrap()
             .map_err(io::Error::other)??;
-        wait_for_service(name, &mut process).await
+        wait_for_service(name, &process).await
     })
     .await
 }
@@ -60,7 +60,7 @@ where
 }
 
 /// Checks for early process exit between connection attempts without acquiring the startup reservation.
-pub async fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
+pub async fn wait_for_service(name: &str, process: &Process) -> io::Result<Stream> {
     let mut exit = pin!(process.wait_async());
     loop {
         if let Some(stream) = available(connect(name).await)? {

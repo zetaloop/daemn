@@ -160,10 +160,9 @@ impl Daemon {
     }
 }
 
-/// Handle to a spawned background process.
+/// Dropping the handle leaves the process running. On Unix, daemn reaps it automatically.
 ///
-/// Dropping `Process` detaches the handle and leaves the process running
-/// without leaving a zombie process.
+/// Multiple callers can wait for the same exit status. Another thread can call [`Self::kill`] while they wait.
 #[derive(Debug)]
 pub struct Process {
     #[cfg(unix)]
@@ -176,26 +175,26 @@ impl Process {
     pub fn id(&self) -> u32 {
         self.inner.id()
     }
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.inner.try_wait()
     }
-    pub(crate) fn wait_for_exit(&mut self, timeout_ms: u16) -> io::Result<Option<ExitStatus>> {
+    pub(crate) fn wait_for_exit(&self, timeout_ms: u16) -> io::Result<Option<ExitStatus>> {
         self.inner.poll(timeout_ms.into())
     }
-    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub fn wait(&self) -> io::Result<ExitStatus> {
         self.inner.wait()
     }
 
     /// Cancelling this wait leaves the process running and its exit status available.
     #[cfg(feature = "tokio")]
-    pub async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+    pub async fn wait_async(&self) -> io::Result<ExitStatus> {
         if let Some(status) = self.try_wait()? {
             return Ok(status);
         }
         self.inner.wait_async().await
     }
 
-    pub fn kill(&mut self) -> io::Result<()> {
+    pub fn kill(&self) -> io::Result<()> {
         self.inner.kill()
     }
 }

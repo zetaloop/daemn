@@ -14,7 +14,7 @@ pub(crate) mod asynchronous;
 /// Startup completes as soon as [`connect`] succeeds, so a service should finish
 /// initializing before calling [`listen`].
 pub fn activate(name: &str, daemon: Daemon) -> io::Result<Stream> {
-    activate_with(name, || wait_for_service(name, &mut daemon.spawn()?))
+    activate_with(name, || wait_for_service(name, &daemon.spawn()?))
 }
 
 /// Connects to `name`, or runs `on_missing` while holding the `daemn.<name>` startup reservation.
@@ -50,7 +50,7 @@ pub fn activate_with(
 }
 
 /// Waits for a service connection without acquiring the startup reservation. Checks `process` for early exit between connection attempts.
-pub fn wait_for_service(name: &str, process: &mut Process) -> io::Result<Stream> {
+pub fn wait_for_service(name: &str, process: &Process) -> io::Result<Stream> {
     loop {
         if let Some(stream) = available(connect(name))? {
             return Ok(stream);

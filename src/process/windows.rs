@@ -259,17 +259,13 @@ fn nt_error(result: NTSTATUS) -> io::Error {
 pub(super) struct Process {
     handle: OwnedHandle,
     pid: u32,
-    status: Option<ExitStatus>,
 }
 
 impl Process {
     pub(super) fn id(&self) -> u32 {
         self.pid
     }
-    pub(super) fn poll(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
-        if self.status.is_some() {
-            return Ok(self.status);
-        }
+    pub(super) fn poll(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
         match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), timeout) } {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
@@ -277,21 +273,20 @@ impl Process {
                 if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &raw mut code) } == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                self.status = Some(ExitStatus::from_raw(code));
-                Ok(self.status)
+                Ok(Some(ExitStatus::from_raw(code)))
             }
             _ => Err(io::Error::last_os_error()),
         }
     }
-    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub(super) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.poll(0)
     }
-    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub(super) fn wait(&self) -> io::Result<ExitStatus> {
         Ok(self.poll(INFINITE)?.unwrap())
     }
 
     #[cfg(feature = "tokio")]
-    pub(super) async fn wait_async(&mut self) -> io::Result<ExitStatus> {
+    pub(super) async fn wait_async(&self) -> io::Result<ExitStatus> {
         use ::tokio::sync::oneshot;
         use std::cell::UnsafeCell;
         use windows_sys::Win32::System::Threading::{
@@ -341,7 +336,7 @@ impl Process {
         self.wait()
     }
 
-    pub(super) fn kill(&mut self) -> io::Result<()> {
+    pub(super) fn kill(&self) -> io::Result<()> {
         if self.try_wait()?.is_some() {
             return Ok(());
         }
@@ -610,6 +605,5 @@ pub(super) fn spawn(daemon: Daemon) -> io::Result<Process> {
     Ok(Process {
         handle,
         pid: info.dwProcessId,
-        status: None,
     })
 }
