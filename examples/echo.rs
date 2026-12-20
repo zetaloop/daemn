@@ -27,10 +27,11 @@ fn main() -> io::Result<()> {
         }
         [mode, name, message] if mode == "connect" => {
             let mut stream = daemn::connect(name)?;
-            stream.write_all(message.as_bytes())?;
-            let mut response = vec![0; message.len()];
+            let request = format!("{message}\n");
+            stream.write_all(request.as_bytes())?;
+            let mut response = vec![0; request.len()];
             stream.read_exact(&mut response)?;
-            if response != message.as_bytes() {
+            if response != request.as_bytes() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "echo response differs from the request",

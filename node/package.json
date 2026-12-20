@@ -17,7 +17,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "napi build --release --platform --output-dir dist --js binding.cjs --dts binding.d.cts && tsc"
+    "build": "napi build --release --platform --output-dir dist --js binding.cjs --dts binding.d.cts && tsc && node -e \"require('node:fs').copyFileSync('../LICENSE', 'dist/LICENSE')\""
   },
   "napi": {
     "binaryName": "daemn"

@@ -1,18 +1,16 @@
 # daemn
 
-IPC and daemon processes for Rust.
+Rust, [Node.js](node) and [Python](python) programs can share a background service on macOS, Linux and Windows. Clients find it by name, without a socket file or a fixed port.
 
-Connect by name on macOS, Linux, and Windows, without socket files or fixed ports.
+## Sharing a service
 
-## Usage
-
-An echo service, built as `worker`:
+An echo service, compiled as `worker`:
 
 ```rust,no_run
 use std::{io, thread};
 
 fn main() -> io::Result<()> {
-    let listener = daemn::listen("my-service")?;
+    let listener = daemn::listen("echo")?;
     for stream in listener.incoming() {
         let (mut reader, mut writer) = stream?.split();
         thread::spawn(move || io::copy(&mut reader, &mut writer));
@@ -21,25 +19,24 @@ fn main() -> io::Result<()> {
 }
 ```
 
-Connect to it, starting `worker` when needed:
+`activate` connects to `echo`, starting `worker` if needed. If several clients call it at once, only one starts the service. Each gets its own connection, and the service keeps running after the first client exits.
 
 ```rust,no_run
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 
 fn main() -> io::Result<()> {
-    let mut stream = daemn::activate("my-service", daemn::Daemon::new("worker"))?;
-    stream.write_all(b"hello")?;
-    let mut reply = [0; 5];
-    stream.read_exact(&mut reply)?;
+    let mut stream = daemn::activate("echo", daemn::Daemon::new("./worker"))?;
+    stream.write_all(b"hello\n")?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    print!("{reply}");
     Ok(())
 }
 ```
 
-`activate` coordinates a single cold start across concurrent callers; `connect` connects to an existing service without starting one. `Daemon` spawns a background process detached from terminal sessions and inherited Windows Jobs, and `Stream` exposes peer PID and OS account identity.
+A `status` or `stop` command can use `daemn::connect("echo")` to reach an existing service without starting one.
 
-With the `tokio` feature, `daemn::tokio` uses the same endpoints and coordinates startup with synchronous callers.
-
-[API documentation](https://docs.rs/daemn) | [Examples](examples)
+[Rust API](https://docs.rs/daemn) | [Tokio API](https://docs.rs/daemn/latest/daemn/tokio/) (`tokio` feature) | [Examples](examples)
 
 ## License
 
