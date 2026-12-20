@@ -1,0 +1,30 @@
+{
+  "name": "daemn",
+  "version": "0.3.0",
+  "description": "Local named IPC and detached background processes",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zetaloop/daemn.git",
+    "directory": "node"
+  },
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "types": "./dist/index.d.ts",
+    "default": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "napi build --release --platform --output-dir dist --js binding.cjs --dts binding.d.cts && tsc"
+  },
+  "napi": {
+    "binaryName": "daemn"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.12.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

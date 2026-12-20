@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "NodeNext",
+    "strict": true,
+    "declaration": true,
+    "noEmitOnError": true,
+    "types": ["node"],
+    "outDir": "dist",
+    "rootDir": ".",
+    "rootDirs": [".", "dist"]
+  },
+  "include": ["*.ts"]
+}
