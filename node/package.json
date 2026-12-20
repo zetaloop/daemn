@@ -1,6 +1,5 @@
 {
   "name": "daemn",
-  "version": "0.3.0",
   "description": "Local named IPC and detached background processes",
   "repository": {
     "type": "git",
@@ -13,11 +12,11 @@
     "types": "./dist/index.d.ts",
     "default": "./dist/index.js"
   },
-  "files": [
-    "dist"
-  ],
+  "publishConfig": {
+    "directory": "dist"
+  },
   "scripts": {
-    "build": "napi build --release --platform --output-dir dist --js binding.cjs --dts binding.d.cts && tsc && node -e \"require('node:fs').copyFileSync('../LICENSE', 'dist/LICENSE')\""
+    "build": "node package.mjs && napi build --release --platform --package-json-path dist/package.json --output-dir dist --js binding.cjs --dts binding.d.cts && tsc"
   },
   "napi": {
     "binaryName": "daemn"

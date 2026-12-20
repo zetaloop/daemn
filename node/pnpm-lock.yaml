@@ -17,6 +17,7 @@ importers:
       typescript:
         specifier: ^7.1.2
         version: 7.1.2
+    publishDirectory: dist
 
 packages:
 
