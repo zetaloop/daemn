@@ -26,7 +26,7 @@ pub mod tokio;
 mod user;
 
 pub use process::{Daemon, Process, Stdio};
-pub use service::{activate, activate_with, wait_for_service};
+pub use service::{Activation, activate, activate_with, coordinate, wait_for_service};
 pub use user::User;
 
 #[cfg(target_os = "linux")]

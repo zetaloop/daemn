@@ -6,7 +6,7 @@ use ::tokio::{
     time::timeout,
 };
 
-use super::{Join, available, coordination_name, drained, exited, join, reserve};
+use super::{Activation, Join, available, coordination_name, drained, exited, join, reserve};
 use crate::{
     Daemon, Process,
     tokio::{RETRY, Stream, connect},
@@ -35,12 +35,20 @@ pub async fn activate_with<F>(name: &str, on_missing: impl FnOnce() -> F) -> io:
 where
     F: Future<Output = io::Result<Stream>>,
 {
+    match coordinate(name).await? {
+        Activation::Connected(stream) => Ok(stream),
+        Activation::Start(_listener) => on_missing().await,
+    }
+}
+
+/// As in [`crate::coordinate`], the caller responsible for startup holds a synchronous listener on `daemn.<name>`.
+pub async fn coordinate(name: &str) -> io::Result<Activation<Stream>> {
     if let Some(stream) = available(connect(name).await)? {
-        return Ok(stream);
+        return Ok(Activation::Connected(stream));
     }
 
     let coordination = coordination_name(name);
-    let Some(_listener) = reserve(&coordination)? else {
+    let Some(listener) = reserve(&coordination)? else {
         loop {
             match join(&coordination, connect(&coordination).await)? {
                 Join::Binding => yield_now().await,
@@ -51,12 +59,12 @@ where
                 Join::Finished => break,
             }
         }
-        return connect(name).await;
+        return connect(name).await.map(Activation::Connected);
     };
-    if let Some(stream) = available(connect(name).await)? {
-        return Ok(stream);
-    }
-    on_missing().await
+    Ok(match available(connect(name).await)? {
+        Some(stream) => Activation::Connected(stream),
+        None => Activation::Start(listener),
+    })
 }
 
 /// Checks for early process exit between connection attempts without acquiring the startup reservation.

@@ -8,6 +8,14 @@ pub(crate) const RETRY_MS: u16 = 10;
 #[path = "tokio/service.rs"]
 pub(crate) mod asynchronous;
 
+/// Either a connection to the service or the right to start it.
+#[derive(Debug)]
+pub enum Activation<S = Stream> {
+    Connected(S),
+    /// Dropping this listener releases `daemn.<name>`. Waiting clients then try to connect to the service.
+    Start(Listener),
+}
+
 /// Connects to `name`, coordinating a single cold start with `daemon` if unavailable.
 ///
 /// Cold starts use `daemn.<name>` in the same namespace to coordinate callers.
@@ -26,12 +34,22 @@ pub fn activate_with(
     name: &str,
     on_missing: impl FnOnce() -> io::Result<Stream>,
 ) -> io::Result<Stream> {
+    match coordinate(name)? {
+        Activation::Connected(stream) => Ok(stream),
+        Activation::Start(_listener) => on_missing(),
+    }
+}
+
+/// Returns a connection or reserves `daemn.<name>` until the caller drops the listener.
+///
+/// [`activate_with`] releases the name when the callback returns.
+pub fn coordinate(name: &str) -> io::Result<Activation> {
     if let Some(stream) = available(connect(name))? {
-        return Ok(stream);
+        return Ok(Activation::Connected(stream));
     }
 
     let coordination = coordination_name(name);
-    let Some(_listener) = reserve(&coordination)? else {
+    let Some(listener) = reserve(&coordination)? else {
         loop {
             match join(&coordination, connect(&coordination))? {
                 Join::Binding => thread::yield_now(),
@@ -42,11 +60,14 @@ pub fn activate_with(
                 Join::Finished => break,
             }
         }
-        return connect(name);
+        return connect(name).map(Activation::Connected);
     };
 
     // A previous owner may have completed startup before this caller acquired the name.
-    available(connect(name))?.map_or_else(on_missing, Ok)
+    Ok(match available(connect(name))? {
+        Some(stream) => Activation::Connected(stream),
+        None => Activation::Start(listener),
+    })
 }
 
 /// Waits for a service connection without acquiring the startup reservation. Checks `process` for early exit between connection attempts.
