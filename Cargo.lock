@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "daemn"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mach2",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "daemn-bindings"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "daemn",
  "libc",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "daemn-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "daemn",
  "daemn-bindings",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "daemn-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "daemn",
  "daemn-bindings",
