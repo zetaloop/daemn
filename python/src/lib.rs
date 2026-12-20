@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use daemn::Activation;
 use pyo3::{prelude::*, types::PyBytes};
 
+mod asynchronous;
 mod process;
 
 #[pyclass(frozen)]
@@ -80,6 +81,7 @@ fn current_user() -> PyResult<String> {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    asynchronous::register(m)?;
     m.add_class::<Stream>()?;
     m.add_class::<Listener>()?;
     m.add_class::<process::Process>()?;

@@ -66,6 +66,12 @@ impl Process {
         Ok(exit_code(py.detach(|| self.0.wait())?))
     }
 
+    fn wait_async(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(exit_code(slf.get().0.wait_async().await?))
+        })
+    }
+
     fn kill(&self) -> PyResult<()> {
         Ok(self.0.kill()?)
     }

@@ -2,45 +2,15 @@
 
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import KW_ONLY, dataclass
-from io import IOBase, RawIOBase
-from os import PathLike
+from io import RawIOBase
 from types import TracebackType
 from typing import override
 
 from . import _native
 from ._native import Process as Process
 from ._native import current_user as current_user
-
-type Path = str | PathLike[str]
-type Stdio = int | IOBase | None
-
-
-@dataclass(frozen=True, slots=True)
-class Daemon:
-    """Standard streams default to the null device. Pass an open file or its descriptor to redirect one."""
-
-    program: Path
-    args: Sequence[Path] = ()
-    _: KW_ONLY
-    cwd: Path | None = None
-    env: dict[str, str] | None = None
-    stdin: Stdio = None
-    stdout: Stdio = None
-    stderr: Stdio = None
-
-    def spawn(self) -> Process:
-        return _native.spawn(self)
-
-
-def _command(command: Daemon | Sequence[Path]) -> Daemon:
-    if isinstance(command, Daemon):
-        return command
-    if isinstance(command, str):
-        return Daemon(command)
-    if not command:
-        raise ValueError("Expected a program name")
-    return Daemon(command[0], command[1:])
+from ._process import Daemon as Daemon
+from ._process import Path, command
 
 
 class Stream(RawIOBase):
@@ -132,7 +102,8 @@ def connect(name: str) -> Stream:
 
 
 def activate(name: str, daemon: Daemon | Sequence[Path]) -> Stream:
-    return Stream(_native.activate(name, _command(daemon)))
+    """Connect to a service, starting it if needed. Concurrent callers share one startup attempt."""
+    return Stream(_native.activate(name, command(daemon)))
 
 
 def activate_with(name: str, on_missing: Callable[[], Stream]) -> Stream:
